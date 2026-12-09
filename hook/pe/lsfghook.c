@@ -193,7 +193,6 @@ static DWORD WINAPI hookSwapChainLater(void *swapChain) {
     static int logged;
     Sleep(1000);
     forEachInterface(swapChain, swapChainIIDs, sizeof swapChainIIDs / sizeof *swapChainIIDs, patchSwapChainInterface);
-    ((ReleaseFn)vtableOf(swapChain)[kRelease])(swapChain);
     if (!logged) {
         logged = 1;
         // which way Present was hooked, and the first bytes of the entry the vtable holds
@@ -210,6 +209,8 @@ static DWORD WINAPI hookSwapChainLater(void *swapChain) {
         line[n] = 0;
         logLine(line);
     }
+    // The worker's reference keeps the swap chain alive through the diagnostic reads.
+    ((ReleaseFn)vtableOf(swapChain)[kRelease])(swapChain);
     return 0;
 }
 
