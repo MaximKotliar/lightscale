@@ -764,10 +764,6 @@ static CGSize nativeCanvasOf(CALayer *layer, CGFloat gameScale, CGFloat *pixelSc
     return CGSizeMake(round(layer.bounds.size.width * scale), round(layer.bounds.size.height * scale));
 }
 
-static BOOL needsUpscale(CGSize native, int inW, int inH) {
-    return native.width > inW + 1 || native.height > inH + 1;
-}
-
 static void sizeOverlay(CAMetalLayer *o, CGSize canvas, CGFloat layerScale) {
     [CATransaction begin];
     [CATransaction setDisableActions:YES];
@@ -876,7 +872,7 @@ static void updateScaler(void) {
     const CGFloat gameScale = o.superlayer ? o.superlayer.contentsScale : o.contentsScale;
     CGFloat pixelScale;
     const CGSize native = nativeCanvasOf(o, gameScale, &pixelScale);
-    const BOOL scale = scalerWanted() && needsUpscale(native, inW, inH);
+    const BOOL scale = scalerWanted() && (native.width > inW + 1 || native.height > inH + 1);
     const CGSize canvas = scale ? native : CGSizeMake(inW, inH);
     sizeOverlay(o, canvas, scale ? pixelScale : gameScale);
     atomic_store(&overlayPointsWide, o.bounds.size.width);
@@ -1031,6 +1027,11 @@ static int timingSlot(id<MTLDevice> device, int kind);
 static double timingRead(int slot);
 static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLTexture> finished);
 
+static void failSnapshotDisplay(QueuedFrame frame, NSString *reason) {
+    stopSnapshot(reason);
+    releaseFrame(frame);
+}
+
 @interface LSFGDisplayLinkTarget : NSObject <CAMetalDisplayLinkDelegate>
 @end
 
@@ -1092,8 +1093,7 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
     }
     id<MTLCommandBuffer> cb = [presentQueue commandBuffer];
     if (snapshot && !cb) {
-        stopSnapshot(@"display command buffer unavailable");
-        releaseFrame(show);
+        failSnapshotDisplay(show, @"display command buffer unavailable");
         return;
     }
     const int timing = settings->hud ? timingSlot(cb.device, kTimingDisplay) : -1;
@@ -1107,23 +1107,20 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             id<MTLRenderCommandEncoder> clear = [cb renderCommandEncoderWithDescriptor:rp];
             if (snapshot && !clear) {
-                stopSnapshot(@"display letterbox clear encoder unavailable");
-                releaseFrame(show);
+                failSnapshotDisplay(show, @"display letterbox clear encoder unavailable");
                 return;
             }
             [clear endEncoding];
         }
         int encoded = lss.encode(sc->ctx, (__bridge const void *)cb, (__bridge const void *)frame, (__bridge const void *)dst, sc->outX, sc->outY);
         if (snapshot && encoded != 1) {
-            stopSnapshot(@"scaler encode failed");
-            releaseFrame(show);
+            failSnapshotDisplay(show, @"scaler encode failed");
             return;
         }
     } else {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (snapshot && !blit) {
-            stopSnapshot(@"display blit encoder unavailable");
-            releaseFrame(show);
+            failSnapshotDisplay(show, @"display blit encoder unavailable");
             return;
         }
         [blit copyFromTexture:frame toTexture:dst];
@@ -1679,10 +1676,12 @@ static BOOL snapshotTextureMatches(id<MTLTexture> texture, id<MTLTexture> real) 
            texture.width == real.width && texture.height == real.height;
 }
 
-static BOOL snapshotNeedsRealFallback(void) { return snapshotConfig.hud || currentSnapshotScaler() != nil; }
-
 // Keep only the newest unread real snapshot when no generated frames are being shown.
 static void publishSnapshotReal(int slot, CFTimeInterval sourceTime) {
+    if (snapshotConfig.enabled && !snapshotConfig.hud && currentSnapshotScaler() == nil) {
+        releaseSnapshotSlot(slot);
+        return;
+    }
     os_unfair_lock_lock(&queueLock);
     if (atomic_load(&overlayState) == 2) {
         drainSnapshotQueueLocked();
@@ -1742,8 +1741,7 @@ static void consumeSnapshot(int slot, uint64_t sequence, CFTimeInterval sourceTi
                 invalidateSnapshotOutput();
                 snapshotFGLastInput = 0;
             }
-            if (snapshotNeedsRealFallback()) publishSnapshotReal(slot, sourceTime);
-            else releaseSnapshotSlot(slot);
+            publishSnapshotReal(slot, sourceTime);
             return;
         }
         if (snapshotFGInFlight) {
@@ -1807,10 +1805,8 @@ static void consumeSnapshot(int slot, uint64_t sequence, CFTimeInterval sourceTi
                         presentSlot(slot, generated, now); // queueLock transfers ownership to the display link
                         return;
                     }
-                    if (snapshotNeedsRealFallback()) {
-                        publishSnapshotReal(slot, sourceTime);
-                        return;
-                    }
+                    publishSnapshotReal(slot, sourceTime);
+                    return;
                 } else if (epoch == snapshotEpoch) {
                     invalidateSnapshotOutput();
                 }
