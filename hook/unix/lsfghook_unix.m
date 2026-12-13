@@ -502,7 +502,40 @@ static BOOL loadScaleBridge(void) {
 // The upscaler the display link draws with: the game's frame (in) into an aspect-fit rect (out) of the overlay's
 // drawable (canvas, the window's real pixels). NULL: frames are shown at their own size.
 typedef struct { void *ctx; int inW, inH, outW, outH, outX, outY, canvasW, canvasH, mode, perf; float sharpness; } ScaleCtx;
-static ScaleCtx *_Atomic scaleCurrent;
+static ScaleCtx *_Atomic scaleCurrent; // standard presenter only
+
+// Readers keep the snapshot scaler alive independently of the published reference.
+@interface LSFGSnapshotScaler : NSObject {
+@public
+    ScaleCtx *scale;
+}
+@end
+
+@implementation LSFGSnapshotScaler
+- (void)dealloc {
+    if (scale) { lss.destroy(scale->ctx); free(scale); }
+}
+@end
+
+static os_unfair_lock snapshotScalerLock = OS_UNFAIR_LOCK_INIT;
+static LSFGSnapshotScaler *snapshotScaler;
+
+static LSFGSnapshotScaler *currentSnapshotScaler(void) {
+    os_unfair_lock_lock(&snapshotScalerLock);
+    LSFGSnapshotScaler *scaler = snapshotScaler;
+    os_unfair_lock_unlock(&snapshotScalerLock);
+    return scaler;
+}
+
+static void retireSnapshotScaler(void) {
+    os_unfair_lock_lock(&snapshotScalerLock);
+    // Keep destruction (including the bridge's GPU allocations) outside the lock.
+    __attribute__((objc_precise_lifetime)) LSFGSnapshotScaler *retired = snapshotScaler;
+    snapshotScaler = nil;
+    os_unfair_lock_unlock(&snapshotScalerLock);
+    (void)retired;
+}
+
 static _Atomic bool scaleUpdateQueued;   // an updateScaler is queued or its upscaler is still being built
 static BOOL scalerWanted(void) { return scaleAvailable && config.scaler != 0; }
 // The overlay is needed even without frame generation: to scale the game's frames, or to draw the HUD on them.
@@ -604,6 +637,8 @@ static void setOverlayHidden(BOOL hidden) {
 }
 
 static void startDisplayLink(CAMetalLayer *layer);
+static void stopSnapshot(NSString *reason);
+static void prepareSnapshotScaler(CAMetalLayer *o, CAMetalLayer *game);
 
 // The overlay draws in the game's pixel format and colour space (10-bit HDR10 when the game's HDR is on), and the
 // HUD converts its colours to match (main thread).
@@ -624,6 +659,26 @@ static void matchGameColor(CAMetalLayer *o, CAMetalLayer *game) {
                  game.EDRMetadata ?: @"none", lsfgHudSetColorSpace(game.colorspace));
         if (name) CFRelease(name);
     }
+}
+
+static void finishOverlayAttachment(CAMetalLayer *o, CAMetalLayer *game, LSFGSnapshotScaler *scaler) {
+    if (snapshotActive()) {
+        atomic_store(&overlayPointsWide, o.bounds.size.width);
+        int attaching = 1;
+        if (scaler) os_unfair_lock_lock(&snapshotScalerLock);
+        BOOL attached = atomic_compare_exchange_strong(&overlayState, &attaching, 2);
+        if (scaler) {
+            if (attached) snapshotScaler = scaler;
+            os_unfair_lock_unlock(&snapshotScalerLock);
+        }
+        if (!attached) { [o removeFromSuperlayer]; return; }
+    }
+    startDisplayLink(o);
+    if (!snapshotActive()) {
+        atomic_store(&overlayState, 2);
+        updateScaler();
+    }
+    lsfg_log(@"overlay attached: %.0fx%.0f on %@", o.drawableSize.width, o.drawableSize.height, NSStringFromClass([game class]));
 }
 
 // Puts our overlay layer on top of the game's layer (main thread; ready a moment later).
@@ -650,17 +705,8 @@ static void attachOverlay(CAMetalLayer *game) {
         [game addSublayer:o];
         [CATransaction commit];
         overlay = o;
-        if (snapshotActive()) {
-            atomic_store(&overlayPointsWide, o.bounds.size.width);
-            int attaching = 1;
-            if (!atomic_compare_exchange_strong(&overlayState, &attaching, 2)) { [o removeFromSuperlayer]; return; }
-        }
-        startDisplayLink(o);
-        if (!snapshotActive()) {
-            atomic_store(&overlayState, 2);
-            updateScaler();
-        }
-        lsfg_log(@"overlay attached: %.0fx%.0f on %@", o.drawableSize.width, o.drawableSize.height, NSStringFromClass([game class]));
+        if (snapshotActive() && snapshotConfig.scaler) prepareSnapshotScaler(o, game);
+        else finishOverlayAttachment(o, game, nil);
     });
 }
 
@@ -711,6 +757,111 @@ static BOOL overlayOnGameLayer(void) {
     return NO;
 }
 
+// Use screen pixels even when the game renders at 1x on a Retina screen.
+static CGSize nativeCanvasOf(CALayer *layer, CGFloat gameScale, CGFloat *pixelScale) {
+    const CGFloat scale = MAX(gameScale, screenScaleOf(layer));
+    if (pixelScale) *pixelScale = scale;
+    return CGSizeMake(round(layer.bounds.size.width * scale), round(layer.bounds.size.height * scale));
+}
+
+static BOOL needsUpscale(CGSize native, int inW, int inH) {
+    return native.width > inW + 1 || native.height > inH + 1;
+}
+
+static void sizeOverlay(CAMetalLayer *o, CGSize canvas, CGFloat layerScale) {
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (o.contentsScale != layerScale) o.contentsScale = layerScale;
+    if (!CGSizeEqualToSize(o.drawableSize, canvas)) o.drawableSize = canvas;
+    [CATransaction commit];
+}
+
+static CGSize aspectFitSize(CGSize canvas, int inW, int inH) {
+    const double f = MIN(canvas.width / inW, canvas.height / inH);
+    return CGSizeMake(llround(inW * f), llround(inH * f));
+}
+
+static ScaleCtx *createScaler(id<MTLDevice> device, MTLPixelFormat format, int inW, int inH, CGSize canvas,
+                              int mode, float sharpness, int perf) {
+    const CGSize fit = aspectFitSize(canvas, inW, inH);
+    const int ow = (int)fit.width, oh = (int)fit.height;
+    char error[512] = {0};
+    CFTimeInterval t0 = CACurrentMediaTime();
+    ScaleCtx *next = calloc(1, sizeof *next);
+    if (!next) { lsfg_log(@"scaling off: cannot allocate scaler context"); return NULL; }
+    void *ctx = lss.create((__bridge const void *)device, inW, inH, ow, oh, (unsigned)format, mode, sharpness, perf, error, sizeof error);
+    if (!ctx) {
+        lsfg_log(@"scaling off: %s", error);
+        free(next);
+        return NULL;
+    }
+    *next = (ScaleCtx){ ctx, inW, inH, ow, oh, ((int)canvas.width - ow) / 2, ((int)canvas.height - oh) / 2,
+                        (int)canvas.width, (int)canvas.height, mode, perf, sharpness };
+    lsfg_log(@"scaling %dx%d -> %dx%d in a %.0fx%.0f window (mode %d, sharpness %.2f), set up in %.2fs", inW, inH,
+             ow, oh, canvas.width, canvas.height, mode, sharpness, CACurrentMediaTime() - t0);
+    return next;
+}
+
+// Only the main thread reads window geometry. This is fixed even when there's nothing to upscale at launch.
+static CGSize snapshotNativeCanvas, snapshotDrawableSize;
+static BOOL snapshotCanvasMatches(CAMetalLayer *o, CAMetalLayer *game) {
+    return game && game == fgLayer && o.superlayer == game && game.device == fgDevice && game.pixelFormat == fgFormat &&
+           CGSizeEqualToSize(o.bounds.size, game.bounds.size) && CGSizeEqualToSize(o.drawableSize, snapshotDrawableSize) &&
+           CGSizeEqualToSize(nativeCanvasOf(game, game.contentsScale, NULL), snapshotNativeCanvas);
+}
+
+static void prepareSnapshotScaler(CAMetalLayer *o, CAMetalLayer *game) {
+    if (atomic_load(&overlayState) != 1) { [o removeFromSuperlayer]; return; }
+    id<MTLDevice> device = fgDevice;
+    const MTLPixelFormat format = fgFormat;
+    const int inW = (int)fgWidth, inH = (int)fgHeight;
+    CGFloat pixelScale;
+    const CGSize native = nativeCanvasOf(game, game.contentsScale, &pixelScale);
+    snapshotNativeCanvas = native;
+    // Metal 4's 2D texture limit is 16384; LS1 also allocates a texture twice its input size.
+    const int maxDimension = 16384;
+    if (!(native.width > 0 && native.height > 0 && native.width <= maxDimension && native.height <= maxDimension) ||
+        !device || game != fgLayer || o.device != device || o.pixelFormat != format) {
+        stopSnapshot(@"invalid scaler canvas or source changed during attachment");
+        [o removeFromSuperlayer];
+        return;
+    }
+    const CGSize fit = aspectFitSize(native, inW, inH);
+    if (fit.width <= inW && fit.height <= inH) {
+        snapshotDrawableSize = CGSizeMake(inW, inH);
+        lsfg_log(@"scaling: frames are %dx%d, scaled to fit the window they would be %.0fx%.0f: nothing to upscale",
+                 inW, inH, fit.width, fit.height);
+        if (snapshotConfig.hud || snapshotConfig.enabled) finishOverlayAttachment(o, game, nil);
+        else {
+            stopSnapshot(@"nothing to upscale; leaving native game presentation");
+            [o removeFromSuperlayer];
+        }
+        return;
+    }
+    if (!scaleAvailable || (snapshotConfig.scaler == 1 && (inW > maxDimension / 2 || inH > maxDimension / 2))) {
+        stopSnapshot(scaleAvailable ? @"source is too large for LS1" : @"scaler bridge unavailable");
+        [o removeFromSuperlayer];
+        return;
+    }
+
+    snapshotDrawableSize = native;
+    sizeOverlay(o, native, pixelScale);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        LSFGSnapshotScaler *scaler = [LSFGSnapshotScaler new];
+        if (scaler) scaler->scale = createScaler(device, format, inW, inH, native, snapshotConfig.scaler,
+                                                snapshotConfig.scalerSharpness, snapshotConfig.scalerPerformance);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            BOOL built = scaler && scaler->scale;
+            if (atomic_load(&overlayState) != 1 || !built || !snapshotCanvasMatches(o, game)) {
+                stopSnapshot(built ? @"scaler canvas or source changed during setup" : @"scaler setup failed");
+                [o removeFromSuperlayer];
+                return;
+            }
+            finishOverlayAttachment(o, game, scaler);
+        });
+    });
+}
+
 // Sizes the overlay for the current scaling setting and builds the upscaler for it (main thread). With scaling on,
 // the overlay's drawable has the window's real pixel size and the game's frames are upscaled into it; otherwise it
 // has the frames' own size.
@@ -722,19 +873,12 @@ static void updateScaler(void) {
                             config.scaler, NSStringFromRect(NSRectFromCGRect(o.bounds)), o.contentsScale);
     if (!o || atomic_load(&overlayState) != 2 || fgWidth == 0) { atomic_store(&scaleUpdateQueued, false); return; }
     const int inW = (int)fgWidth, inH = (int)fgHeight;
-    // The window's real pixels come from its screen, not the game's layer: with CrossOver's high-resolution mode off
-    // the game draws at 1x on a Retina screen, which is what there is to upscale.
     const CGFloat gameScale = o.superlayer ? o.superlayer.contentsScale : o.contentsScale;
-    const CGFloat pixelScale = MAX(gameScale, screenScaleOf(o));
-    const CGSize native = CGSizeMake(round(o.bounds.size.width * pixelScale), round(o.bounds.size.height * pixelScale));
-    const BOOL scale = scalerWanted() && (native.width > inW + 1 || native.height > inH + 1);   // upscaling only
+    CGFloat pixelScale;
+    const CGSize native = nativeCanvasOf(o, gameScale, &pixelScale);
+    const BOOL scale = scalerWanted() && needsUpscale(native, inW, inH);
     const CGSize canvas = scale ? native : CGSizeMake(inW, inH);
-    [CATransaction begin];
-    [CATransaction setDisableActions:YES];
-    const CGFloat layerScale = scale ? pixelScale : gameScale;
-    if (o.contentsScale != layerScale) o.contentsScale = layerScale;
-    if (!CGSizeEqualToSize(o.drawableSize, canvas)) o.drawableSize = canvas;
-    [CATransaction commit];
+    sizeOverlay(o, canvas, scale ? pixelScale : gameScale);
     atomic_store(&overlayPointsWide, o.bounds.size.width);
     const int mode = config.scaler, perf = config.scalerPerformance;
     const float sharpness = config.scalerSharpness;
@@ -753,20 +897,7 @@ static void updateScaler(void) {
         }
         ScaleCtx *next = NULL;
         if (scale && device) {
-            const double f = MIN(canvas.width / inW, canvas.height / inH);
-            const int ow = (int)llround(inW * f), oh = (int)llround(inH * f);
-            char error[512] = {0};
-            CFTimeInterval t0 = CACurrentMediaTime();
-            void *ctx = lss.create((__bridge const void *)device, inW, inH, ow, oh, (unsigned)format, mode, sharpness, perf, error, sizeof error);
-            if (!ctx) {
-                lsfg_log(@"scaling off: %s", error);
-            } else {
-                next = calloc(1, sizeof *next);
-                *next = (ScaleCtx){ ctx, inW, inH, ow, oh, ((int)canvas.width - ow) / 2, ((int)canvas.height - oh) / 2,
-                                    (int)canvas.width, (int)canvas.height, mode, perf, sharpness };
-                lsfg_log(@"scaling %dx%d -> %dx%d in a %.0fx%.0f window (mode %d, sharpness %.2f), set up in %.2fs", inW, inH,
-                         ow, oh, canvas.width, canvas.height, mode, sharpness, CACurrentMediaTime() - t0);
-            }
+            next = createScaler(device, format, inW, inH, canvas, mode, sharpness, perf);
         } else if (scalerWanted()) {
             lsfg_log(@"scaling: frames are %dx%d, the window %.0fx%.0f: nothing to upscale", inW, inH, native.width, native.height);
         }
@@ -841,7 +972,6 @@ static double adaptiveBuffer; // seconds; see presentSlot
 static uint64_t snapshotEpoch; // under queueLock; invalidation discards queued and late presentations
 static CFTimeInterval snapshotSourceTimes[kSlots]; // immutable while a queued or dequeued frame owns the slot
 static const CFTimeInterval kSnapshotFreshness = 0.15;
-static void stopSnapshot(NSString *reason);
 static void snapshotDisplayCompleted(uint64_t epoch, CFTimeInterval sourceTime);
 static void snapshotDidPresent(uint64_t epoch, CFTimeInterval sourceTime, CFTimeInterval time, BOOL generated);
 static BOOL snapshotTextureMatches(id<MTLTexture> texture, id<MTLTexture> real);
@@ -944,10 +1074,12 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
 
     id<CAMetalDrawable> drawable = update.drawable;
     id<MTLTexture> frame = show.index < 0 ? realRing[show.slot] : genRing[show.slot][show.index], dst = drawable.texture;
-    ScaleCtx *sc = atomic_load(&scaleCurrent);
+    __attribute__((objc_precise_lifetime)) LSFGSnapshotScaler *scaler = snapshot ? currentSnapshotScaler() : nil;
+    ScaleCtx *sc = snapshot ? (scaler ? scaler->scale : NULL) : atomic_load(&scaleCurrent);
     const BOOL scaled = sc && (int)dst.width == sc->canvasW && (int)dst.height == sc->canvasH &&
                         (int)frame.width == sc->inW && (int)frame.height == sc->inH;
-    if (snapshot && !snapshotTextureMatches(dst, frame)) {
+    if (snapshot && !(sc ? scaled && dst.device == frame.device && dst.pixelFormat == frame.pixelFormat
+                          : snapshotTextureMatches(dst, frame))) {
         if (dst) stopSnapshot(@"display drawable size, device or format changed");
         releaseFrame(show);
         return;
@@ -973,9 +1105,20 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
             rp.colorAttachments[0].loadAction = MTLLoadActionClear;
             rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
-            [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+            id<MTLRenderCommandEncoder> clear = [cb renderCommandEncoderWithDescriptor:rp];
+            if (snapshot && !clear) {
+                stopSnapshot(@"display letterbox clear encoder unavailable");
+                releaseFrame(show);
+                return;
+            }
+            [clear endEncoding];
         }
-        lss.encode(sc->ctx, (__bridge const void *)cb, (__bridge const void *)frame, (__bridge const void *)dst, sc->outX, sc->outY);
+        int encoded = lss.encode(sc->ctx, (__bridge const void *)cb, (__bridge const void *)frame, (__bridge const void *)dst, sc->outX, sc->outY);
+        if (snapshot && encoded != 1) {
+            stopSnapshot(@"scaler encode failed");
+            releaseFrame(show);
+            return;
+        }
     } else {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
         if (snapshot && !blit) {
@@ -1002,6 +1145,7 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
     }];
     [cb presentDrawable:drawable];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        (void)scaler; // keep the snapshot scaler alive through GPU completion
         if (snapshot) {
             if (done.status != MTLCommandBufferStatusCompleted) stopSnapshot(@"display command buffer failed");
             else if (atomic_load(&overlayHidden)) snapshotDisplayCompleted(epoch, sourceTime);
@@ -1476,6 +1620,7 @@ static void stopSnapshot(NSString *reason) {
     lsfg_log(@"Metal 4 snapshot presenter stopped: %@ (restart the game)", reason);
     if (atomic_load(&snapshotState) == 2) dispatch_async(presenter, ^{
         invalidateSnapshotOutput();
+        retireSnapshotScaler();
         retireSnapshotFGContext();
     });
 }
@@ -1498,6 +1643,8 @@ static void snapshotDisplayCompleted(uint64_t epoch, CFTimeInterval sourceTime) 
         snapshotRevealPending = YES;
         atomic_store(&overlayHidden, false);
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (snapshotConfig.scaler && atomic_load(&overlayState) == 2 && !snapshotCanvasMatches(overlay, snapshotLayer))
+                stopSnapshot(@"scaler canvas changed");
             [CATransaction begin];
             [CATransaction setDisableActions:YES];
             os_unfair_lock_lock(&queueLock);
@@ -1531,6 +1678,8 @@ static BOOL snapshotTextureMatches(id<MTLTexture> texture, id<MTLTexture> real) 
     return texture && texture.device == real.device && texture.pixelFormat == real.pixelFormat &&
            texture.width == real.width && texture.height == real.height;
 }
+
+static BOOL snapshotNeedsRealFallback(void) { return snapshotConfig.hud || currentSnapshotScaler() != nil; }
 
 // Keep only the newest unread real snapshot when no generated frames are being shown.
 static void publishSnapshotReal(int slot, CFTimeInterval sourceTime) {
@@ -1593,7 +1742,7 @@ static void consumeSnapshot(int slot, uint64_t sequence, CFTimeInterval sourceTi
                 invalidateSnapshotOutput();
                 snapshotFGLastInput = 0;
             }
-            if (snapshotConfig.hud) publishSnapshotReal(slot, sourceTime);
+            if (snapshotNeedsRealFallback()) publishSnapshotReal(slot, sourceTime);
             else releaseSnapshotSlot(slot);
             return;
         }
@@ -1658,7 +1807,7 @@ static void consumeSnapshot(int slot, uint64_t sequence, CFTimeInterval sourceTi
                         presentSlot(slot, generated, now); // queueLock transfers ownership to the display link
                         return;
                     }
-                    if (snapshotConfig.hud) {
+                    if (snapshotNeedsRealFallback()) {
                         publishSnapshotReal(slot, sourceTime);
                         return;
                     }
@@ -1718,7 +1867,8 @@ static void prepareMetal4Snapshots(id<MTLDevice> device, id<MTLTexture> source, 
         snapshotResidency = residency;
         snapshotLayer = layer;
         snapshotWriter = writer;
-        fgWidth = width; fgHeight = height;
+        fgDevice = device;
+        fgWidth = width; fgHeight = height; fgFormat = format;
         // If either pipeline stops producing, uncover the game instead of showing stale output.
         static dispatch_source_t watchdog;
         watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, presenter);
@@ -1732,6 +1882,15 @@ static void prepareMetal4Snapshots(id<MTLDevice> device, id<MTLTexture> source, 
             }
             CAMetalLayer *game = snapshotLayer;
             if (!game || game != fgLayer) { stopSnapshot(@"game layer changed"); return; }
+            // Window moves/resizes can change the native canvas without changing the game's drawable.
+            static _Atomic bool canvasCheckQueued;
+            if (snapshotConfig.scaler && atomic_load(&overlayState) == 2 && !atomic_exchange(&canvasCheckQueued, true)) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    if (atomic_load(&overlayState) == 2 && !snapshotCanvasMatches(overlay, snapshotLayer))
+                        stopSnapshot(@"scaler canvas changed");
+                    atomic_store(&canvasCheckQueued, false);
+                });
+            }
             CFTimeInterval now = CACurrentMediaTime();
             CFTimeInterval lastFeedback = snapshotLastShown > 0 ? snapshotLastShown : snapshotRevealAt;
             if (lastFeedback > 0 && now - lastFeedback > kSnapshotFreshness) invalidateSnapshotOutput();
@@ -1767,7 +1926,8 @@ static void snapshotMetal4(id<MTL4CommandQueue> queue, id<MTLTexture> source, CA
             return;
         }
         atomic_store(&overlayHidden, true);
-        lsfg_log(@"Metal 4 same-queue snapshots active (%s)", snapshotConfig.enabled ? "2x FG" : "HUD only");
+        lsfg_log(@"Metal 4 same-queue snapshots active (FG %s, HUD %s, scaler mode %d)",
+                 snapshotConfig.enabled ? "2x" : "off", snapshotConfig.hud ? "on" : "off", snapshotConfig.scaler);
     }
     if (state == 0) prepareMetal4Snapshots(device, source, layer, queue);
     if (state != 2) return;
@@ -2290,7 +2450,9 @@ static void publishHUD(const long *c, int shown, double mean, double sd, double 
         snprintf(h.upscaler, sizeof h.upscaler, "MetalFX");
     }
     h.upscaleMs = hudUpscaleKind >= 0 ? hudUpscaleMs : 0;
-    ScaleCtx *sc = atomic_load(&scaleCurrent);
+    const BOOL snapshot = snapshotActive();
+    __attribute__((objc_precise_lifetime)) LSFGSnapshotScaler *scaler = snapshot ? currentSnapshotScaler() : nil;
+    ScaleCtx *sc = snapshot ? (scaler ? scaler->scale : NULL) : atomic_load(&scaleCurrent);
     if (sc) {
         static const char *names[] = {"off", "LS1", "FSR", "BCAS", "Bicubic", "Nearest", "NIS"};
         snprintf(h.scaling, sizeof h.scaling, "%s%s %d\u00d7%d \u2192 %d\u00d7%d", names[MAX(0, MIN(sc->mode, 6))],
@@ -2396,11 +2558,11 @@ __attribute__((constructor)) static void lsfg_unix_init(void) {
         const char *snapshot = getenv("LSFG_METAL4_SAME_QUEUE_COPY");
         if (snapshot && strcmp(snapshot, "1") == 0) {
             // Explicit launch settings avoid depending on when Wine reports the .exe path.
-            snapshotRequested = config.scaler == 0 &&
-                ((envOn("LSFG_FG", NO) && config.multiplier == 2) || (!config.enabled && config.hud));
+            snapshotRequested = (config.enabled && envOn("LSFG_FG", NO) && config.multiplier == 2) ||
+                                (!config.enabled && (config.hud || config.scaler != 0));
             if (snapshotRequested) snapshotConfig = config;
             lsfg_log(@"LSFG_METAL4_SAME_QUEUE_COPY %s", snapshotRequested ? "requested; waiting for a verified Metal 4 drawable" :
-                     "ignored: scaling must be off, with FG off/HUD on or explicit 2x FG");
+                     "ignored: requires FG off with HUD/scaling, or explicit 2x FG");
         }
         // A Lossless.dll the user added in the app (a copy bought outside Steam) wins over the Steam install;
         // LSFG_DLL from the environment wins over both. The bridges read LSFG_DLL when they load the DLL.

@@ -78,28 +78,33 @@ The hook reads them when the game starts, matching on the exe name. These enviro
 | `LSFG_HUD=1` | off | Performance HUD in the game (the profile's `hud`) |
 | `LSFG_HUD_SCALE=1.5` | 1 | The HUD's size, 0.5–3 (the profile's `hudScale`) |
 | `LSFG_TRACE=1` | off | Per-frame timing for the first frames |
-| `LSFG_METAL4_SAME_QUEUE_COPY=1` | off | Metal 4 only: show private snapshots with the HUD, 2× frame generation, or both. Display scaling must be off. |
+| `LSFG_METAL4_SAME_QUEUE_COPY=1` | off | Metal 4 only: show private snapshots with display scaling, the HUD, or explicit 2× frame generation. |
 | `LSFG_LOG` | `~/Library/Logs/Lightscale.log` | Log file; every second it records presents, generated frames, on-screen fps, frame-time spread and drops; every 10 s the process's memory footprint |
 
 ### Metal 4 same-queue snapshots
 
 Opt in per game at launch. This path was tested with Path of Exile 2 under NotProton's CrossOver/D3DMetal runner. It copies the finished drawable into a private texture on the game's Metal 4 queue just before `signalDrawable:`. Lightscale reads only the finished copy. The game still presents its own drawables and never waits for Lightscale's frame generation.
 
-Set `LSFG_METAL4_SAME_QUEUE_COPY=1 LSFG_SCALER=off` and choose one of these launch settings:
+Set `LSFG_METAL4_SAME_QUEUE_COPY=1` and choose one of these launch settings:
 
 | Mode | Settings |
 | --- | --- |
-| HUD only | `LSFG_FG=0 LSFG_HUD=1` |
-| 2× frame generation | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=0` |
-| 2× frame generation + HUD | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=1` |
+| Display scaling only | `LSFG_FG=0 LSFG_HUD=0 LSFG_SCALER=nearest` |
+| HUD only | `LSFG_FG=0 LSFG_HUD=1 LSFG_SCALER=off` |
+| 2× frame generation | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=0 LSFG_SCALER=off` |
+| 2× frame generation + HUD | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=1 LSFG_SCALER=off` |
 
-For 2×, leave room for a generated frame between real frames: for example, set `LSFG_FPS_CAP=28` at 60 Hz or `LSFG_FPS_CAP=55` at 120 Hz. When the game runs too fast for 2×, Lightscale pauses FG and continues showing real frames with the HUD if enabled. FG primes its history again before resuming. Snapshot FG, HUD and pacing settings are fixed at launch; the FPS cap and DLSS replacement still use the game profile. Capture plans are unavailable once snapshots activate; ordinary reference captures work while snapshot FG is running.
+In any row, select `nearest`, `nis`, `ls1`, `fsr`, `bcas`, or `bicubic` with `LSFG_SCALER` to enable scaling. Scaling needs the LSS bridge; modes other than nearest and NIS also need Lossless.dll. Set the game to render below the window's native pixel size. Lightscale scales the private snapshots to fit the window, adding black bars if the aspect ratios differ. If the aspect-fit image would be the same size as the source or smaller, the HUD and FG still work at the original size; scaling on its own leaves the game visible.
 
-**Verify:** Check the HUD if enabled, and in 2× mode look for sustained `mtl4.fg.presented` in the log. It counts generated frames with display presentation feedback, not frames merely submitted. Open and close the Steam overlay with Shift+Tab at least five times, leaving it open for 30 seconds each time. Check that Steam is visible and clickable, that the game keeps moving, and that it recovers after closing Steam. Keep checking by eye even if the presentation count looks healthy: the snapshot does not order Metal 3 or other-queue Steam writes, which may be missing from the copied frame.
+For 2×, leave room for a generated frame between real frames: for example, set `LSFG_FPS_CAP=28` at 60 Hz or `LSFG_FPS_CAP=55` at 120 Hz. Lightscale continues showing real frames with scaling or the HUD while FG warms up or pauses because the game is running too fast. Snapshot scaling (including sharpness and performance mode), FG, HUD and pacing settings are fixed at launch; the FPS cap and DLSS replacement still use the game profile. Capture plans are unavailable once snapshots activate; ordinary pre-scale reference captures still work only while snapshot FG is running.
+
+**Verify:** Check that a below-native game frame fills the expected area, including black bars if needed. Check the HUD if enabled, and in 2× mode look for sustained `mtl4.fg.presented` in the log. It counts generated frames with display presentation feedback, not frames merely submitted. Open and close the Steam overlay with Shift+Tab at least five times, leaving it open for 30 seconds each time. Check that Steam is visible and clickable, that the game keeps moving, and that it recovers after closing Steam. Keep checking by eye even if the presentation count looks healthy: the snapshot does not order Metal 3 or other-queue Steam writes, which may be missing from the copied frame.
 
 **Limits and rollback:** The flag does not change the standard HUD or FG in a Metal 3 game. Snapshots activate only after Lightscale matches a Metal 4 render submission and signal to the same drawable acquisition. It also checks observed Metal 4 drawable waits for competing queues. This cannot verify work that bypasses those hooks. If a standard presenter already owns the display when Metal 4 work is detected, Lightscale leaves the game visible rather than switching presenters mid-session.
 
-The game stays visible while Lightscale starts or output goes stale. If Lightscale observes competing queues or loses the writer match after activation, or if the drawable size, device, format or layer changes, it stops the snapshot presenter. GPU failures also stop it. It never switches back to the cross-queue copy after activation. Restart after a stop; remove `LSFG_METAL4_SAME_QUEUE_COPY` before restarting to return to standard behavior.
+The game stays visible while Lightscale starts or output goes stale. If Lightscale observes competing queues or loses the writer match after activation, or if the drawable size, device, format or layer changes, it stops the snapshot presenter. With a scaler selected, a change to the window's native pixel size (including a move to a screen with a different backing scale) also stops it; there is no live scaler rebuild. Scaler setup or encode failures reported by the LSS bridge and GPU command-buffer failures stop it too. The bridge can silently skip work if a compute encoder is unavailable and can abort on some internal allocation failures; the hook cannot fall back in those cases.
+
+Lightscale never switches back to the cross-queue copy after snapshot activation. Restart after a stop; remove `LSFG_METAL4_SAME_QUEUE_COPY` before restarting to return to standard behavior.
 
 ## Limits
 
