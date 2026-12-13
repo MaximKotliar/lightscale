@@ -71,6 +71,7 @@ static NSString *planPath(void) { return [appDataDir() stringByAppendingPathComp
 static void planNext(void);
 
 static void planStart(void) {
+    if (snapshotActive()) { lsfg_log(@"capture plans are unavailable with Metal 4 same-queue snapshots"); return; }
     NSData *data = [NSData dataWithContentsOfFile:planPath()];
     NSDictionary *p = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
     NSArray *variants = [p isKindOfClass:NSDictionary.class] ? p[@"variants"] : nil;
@@ -120,6 +121,13 @@ static void planNext(void) {
 
 // Stats timer, once a second: requests, and the plan's next step.
 static void captureCheckRequest(void) {
+    if (snapshotActive()) {
+        if (plan) {
+            atomic_store(&captureLeft[kCaptureFinal], 0);
+            planFinish(NO);
+        }
+        if (!snapshotConfig.enabled) return;
+    }
     NSString *request = [appDataDir() stringByAppendingPathComponent:@"capture"];
     if ([NSFileManager.defaultManager fileExistsAtPath:request]) {
         NSString *text = [NSString stringWithContentsOfFile:request encoding:NSUTF8StringEncoding error:nil] ?: @"";
@@ -155,7 +163,8 @@ static void captureInstallHotkey(void) {
         const NSEventModifierFlags m = e.modifierFlags & (NSEventModifierFlagControl | NSEventModifierFlagOption |
                                                           NSEventModifierFlagCommand | NSEventModifierFlagShift);
         const BOOL shift = (m & NSEventModifierFlagShift) != 0;
-        if (e.keyCode != 8 || (m & ~NSEventModifierFlagShift) != (NSEventModifierFlagControl | NSEventModifierFlagOption)) return e;
+        if (e.keyCode != 8 || (m & ~NSEventModifierFlagShift) != (NSEventModifierFlagControl | NSEventModifierFlagOption) ||
+            (snapshotActive() && !snapshotConfig.enabled)) return e;
         if (!e.isARepeat) {
             if ([NSFileManager.defaultManager fileExistsAtPath:planPath()]) atomic_store(&planRequested, true);
             else captureStart(shift ? 10 : 1, 0);

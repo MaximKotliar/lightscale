@@ -18,7 +18,7 @@ D3DMetal draws each finished frame into a drawable with a render pass, submits i
 
 - **On commit (Metal 3):** appends to that same command buffer, so the GPU runs it after the game's work. It copies the frame into LSFG, runs LSFG 3.1 (the `LSFGBridge` engine, `liblsfgbridge.dylib`, with shaders from your own `Lossless.dll`), and copies the real and generated frames into a small ring of textures.
 - **On commit (Metal 4):** a game can draw into the drawable in several submissions per frame (TLOU Part II: scene, then UI), so a submit only records the drawable, and frame generation runs once, when the game calls `signalDrawable:` (or `present` if it doesn't), on the finished image. Metal 4 command buffers take no Metal 3 encoders, so the hook runs the same work on its own queue, ordered with the game's queue by two shared events: the game's queue signals once the frame is submitted, and our command buffer waits for that; it signals again as soon as it has copied the frame, and the game's queue waits for that before anything that follows, so the game can't draw into the image before it's read. LSFG itself overlaps the game's next frame.
-- **On present:** doesn't present the game's drawable. The game gets it back immediately, so frame generation can never slow the game down.
+- **On present (standard path):** doesn't present the game's drawable when Lightscale takes over. The game gets it back without waiting for the display.
 - **On our own overlay layer** (a `CAMetalLayer` on top of the game's layer): once the GPU finishes, the generated frames and the real one are queued evenly across one real-frame interval, on a steady cadence with a buffer, so the game's frame-time jitter doesn't reach the screen. The buffer setting is a minimum: when a batch of frames arrives later than its slot on the cadence, the buffer grows by that much (up to 30 ms) and then shrinks back by 0.1 ms per frame. A `CAMetalDisplayLink` on its own thread shows the newest frame due at each display refresh.
 - **2× or 4×:** with 4× the hook generates three frames per real one. When the display can't show them all (60 Hz, or Low Power Mode, which caps the display at 60 Hz), it picks evenly spaced frames, so 4× falls back to a clean 2× instead of dropping frames. When the game itself runs above about half the display's refresh rate (e.g. 80 fps menus on 120 Hz), no generated frame fits, so the hook steps aside: the game shows its own frames and LSFG does no work until the game slows down again (with hysteresis, logged both ways).
 
@@ -78,7 +78,28 @@ The hook reads them when the game starts, matching on the exe name. These enviro
 | `LSFG_HUD=1` | off | Performance HUD in the game (the profile's `hud`) |
 | `LSFG_HUD_SCALE=1.5` | 1 | The HUD's size, 0.5–3 (the profile's `hudScale`) |
 | `LSFG_TRACE=1` | off | Per-frame timing for the first frames |
+| `LSFG_METAL4_SAME_QUEUE_COPY=1` | off | Metal 4 only: show private snapshots with the HUD, 2× frame generation, or both. Display scaling must be off. |
 | `LSFG_LOG` | `~/Library/Logs/Lightscale.log` | Log file; every second it records presents, generated frames, on-screen fps, frame-time spread and drops; every 10 s the process's memory footprint |
+
+### Metal 4 same-queue snapshots
+
+Opt in per game at launch. This path was tested with Path of Exile 2 under NotProton's CrossOver/D3DMetal runner. It copies the finished drawable into a private texture on the game's Metal 4 queue just before `signalDrawable:`. Lightscale reads only the finished copy. The game still presents its own drawables and never waits for Lightscale's frame generation.
+
+Set `LSFG_METAL4_SAME_QUEUE_COPY=1 LSFG_SCALER=off` and choose one of these launch settings:
+
+| Mode | Settings |
+| --- | --- |
+| HUD only | `LSFG_FG=0 LSFG_HUD=1` |
+| 2× frame generation | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=0` |
+| 2× frame generation + HUD | `LSFG_FG=1 LSFG_MULTIPLIER=2 LSFG_HUD=1` |
+
+For 2×, leave room for a generated frame between real frames: for example, set `LSFG_FPS_CAP=28` at 60 Hz or `LSFG_FPS_CAP=55` at 120 Hz. When the game runs too fast for 2×, Lightscale pauses FG and continues showing real frames with the HUD if enabled. FG primes its history again before resuming. Snapshot FG, HUD and pacing settings are fixed at launch; the FPS cap and DLSS replacement still use the game profile. Capture plans are unavailable once snapshots activate; ordinary reference captures work while snapshot FG is running.
+
+**Verify:** Check the HUD if enabled, and in 2× mode look for sustained `mtl4.fg.presented` in the log. It counts generated frames with display presentation feedback, not frames merely submitted. Open and close the Steam overlay with Shift+Tab at least five times, leaving it open for 30 seconds each time. Check that Steam is visible and clickable, that the game keeps moving, and that it recovers after closing Steam. Keep checking by eye even if the presentation count looks healthy: the snapshot does not order Metal 3 or other-queue Steam writes, which may be missing from the copied frame.
+
+**Limits and rollback:** The flag does not change the standard HUD or FG in a Metal 3 game. Snapshots activate only after Lightscale matches a Metal 4 render submission and signal to the same drawable acquisition. It also checks observed Metal 4 drawable waits for competing queues. This cannot verify work that bypasses those hooks. If a standard presenter already owns the display when Metal 4 work is detected, Lightscale leaves the game visible rather than switching presenters mid-session.
+
+The game stays visible while Lightscale starts or output goes stale. If Lightscale observes competing queues or loses the writer match after activation, or if the drawable size, device, format or layer changes, it stops the snapshot presenter. GPU failures also stop it. It never switches back to the cross-queue copy after activation. Restart after a stop; remove `LSFG_METAL4_SAME_QUEUE_COPY` before restarting to return to standard behavior.
 
 ## Limits
 

@@ -75,12 +75,14 @@ static void lsfg_log(NSString *fmt, ...) {
 typedef enum {
     kDrawablePresent, kDrawablePresentAtTime, kDrawablePresentAfter,
     kCBPresent, kCBPresentAtTime, kCBPresentAfter,
-    kMTL4Signal, kMTL4Wait, kNextDrawable, kGenerated, kLinkUpdates, kSkipped, kMTL4Commit, kLateBatches, kCaptured, kCounterCount
+    kMTL4Signal, kMTL4Wait, kNextDrawable, kGenerated, kLinkUpdates, kSkipped, kMTL4Commit, kLateBatches, kCaptured,
+    kSnapshotFGPresented, kCounterCount
 } Counter;
 static const char *counterNames[kCounterCount] = {
     "drawable.present", "drawable.presentAtTime", "drawable.presentAfterMinimumDuration",
     "cmdbuf.presentDrawable", "cmdbuf.presentDrawable:atTime", "cmdbuf.presentDrawable:afterMinimumDuration",
     "mtl4queue.signalDrawable", "mtl4queue.waitForDrawable", "layer.nextDrawable", "generated", "link.updates", "frames.skipped", "mtl4queue.commit", "batches.late", "frames.captured",
+    "mtl4.fg.presented",
 };
 static _Atomic long counters[kCounterCount];
 static _Atomic bool describedLayer;
@@ -217,8 +219,8 @@ static CFTimeInterval lastCompletion, frameInterval;      // GPU completion cade
 
 // Our own presentation layer, a sublayer on top of the game's layer.
 //
-// The game's drawables are never shown: each real frame is copied into a ring texture, and
-// generated + real frames are shown on this overlay from our own queue. That way the game
+// In the normal takeover path the game's drawables aren't shown: each real frame is copied into a
+// ring texture, and generated + real frames are shown on this overlay from our own queue. That way the game
 // gets its drawables back immediately (it never waits for the display), and pacing is ours.
 // With only the game's 3 drawables, holding generated and real frames until the compositor
 // showed them (~25 ms after the GPU finished) made the game wait in nextDrawable.
@@ -251,6 +253,20 @@ enum { kMaxGenerated = 3 };             // 4x: three frames between each pair of
 static id<MTLTexture> realRing[kSlots], genRing[kSlots][kMaxGenerated];
 static dispatch_semaphore_t slotsFree;
 static int nextSlot;
+static BOOL snapshotRequested;          // eligible launch settings; not a renderer selection
+enum { kPresenterUnselected, kPresenterStandard, kPresenterSnapshot, kPresenterStandardStopped };
+static _Atomic int presenterPath;      // either path can claim the shared display resources, once
+static BOOL snapshotActive(void) { return atomic_load(&presenterPath) == kPresenterSnapshot; }
+static BOOL standardStopped(void) { return atomic_load(&presenterPath) == kPresenterStandardStopped; }
+
+static BOOL allowStandardEncode(BOOL wanted) {
+    int path = atomic_load(&presenterPath);
+    if (path == kPresenterUnselected && wanted &&
+        atomic_compare_exchange_strong(&presenterPath, &path, kPresenterStandard)) return YES;
+    return path == kPresenterStandard;
+}
+static _Atomic unsigned snapshotSlots;
+static void releaseSnapshotSlot(int slot) { atomic_fetch_and(&snapshotSlots, ~(1U << slot)); }
 static id<MTLCommandQueue> presentQueue;
 static dispatch_queue_t presenter;
 static NSMutableSet<NSNumber *> *captured; // game drawable textures whose frame we took over
@@ -287,8 +303,11 @@ static void trackPresented(id<CAMetalDrawable> d) {
 // single-pass variant. hudScale: the HUD's size, 1 = Metal HUD-like.
 // fpsCap: the game's frame rate limit (frameCapWait): 0 off, -1 auto (the display's refresh rate divided by the frames
 // shown per real frame), otherwise frames per second.
-static struct { BOOL enabled, performance; int multiplier; float flowScale, bufferMs; int upscaler, nssQuality;
-                int scaler; float scalerSharpness; BOOL scalerPerformance; BOOL hud; float hudScale; int fpsCap; } config = { YES, YES, 2, 1.0f, 8.0f, 0, 1, 0, 0.5f, NO, NO, 1.0f, 0 };
+typedef struct { BOOL enabled, performance; int multiplier; float flowScale, bufferMs; int upscaler, nssQuality;
+                 int scaler; float scalerSharpness; BOOL scalerPerformance; BOOL hud; float hudScale; int fpsCap; } HookConfig;
+static HookConfig config = { YES, YES, 2, 1.0f, 8.0f, 0, 1, 0, 0.5f, NO, NO, 1.0f, 0 };
+static HookConfig snapshotConfig; // launch values used by the snapshot presenter only
+static const HookConfig *presenterSettings(void) { return snapshotActive() ? &snapshotConfig : &config; }
 static int scalerMode(NSString *s) {
     NSArray *names = @[@"off", @"ls1", @"fsr", @"bcas", @"bicubic", @"nearest", @"nis"];
     NSUInteger i = [names indexOfObject:s.lowercaseString];
@@ -401,6 +420,12 @@ static BOOL traceOn(void);
 static void applyConfigChanges(void) {
     typeof(config) before = config;
     loadConfig();
+    if (snapshotActive()) {
+        // The active presenter reads its launch settings; the cap and NSS still read the profile.
+        if (config.upscaler != before.upscaler || config.nssQuality != before.nssQuality)
+            atomic_fetch_add(&totalSettingsChanges, 1);
+        return;
+    }
     __typeof__(config) measured = before;   // the HUD's size doesn't change what it measures
     measured.hudScale = config.hudScale;
     if (memcmp(&measured, &config, sizeof config) != 0) atomic_fetch_add(&totalSettingsChanges, 1);
@@ -506,6 +531,11 @@ static void allocateRings(id<MTLDevice> device, NSUInteger w, NSUInteger h, MTLP
     }
 }
 
+static void preparePresenter(id<MTLDevice> device) {
+    presentQueue = [device newCommandQueue];
+    presenter = dispatch_queue_create("lsfg.presenter", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+}
+
 // Builds the LSFG context and ring textures in the background (pipelines can take a moment).
 static void fgCreateContext(id<MTLDevice> device, id<MTLTexture> frame) {
     int expected = 0;
@@ -524,8 +554,7 @@ static void fgCreateContext(id<MTLDevice> device, id<MTLTexture> frame) {
         }
         fgDevice = device;
         allocateRings(device, w, h, format, ctx ? config.multiplier : 1);
-        presentQueue = [device newCommandQueue];
-        presenter = dispatch_queue_create("lsfg.presenter", dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        preparePresenter(device);
         slotsFree = dispatch_semaphore_create(kSlots);
         fgContext = ctx;
         fgWidth = w; fgHeight = h; fgFormat = format;
@@ -566,7 +595,10 @@ static void setOverlayHidden(BOOL hidden) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
-        overlay.hidden = atomic_load(&overlayHidden);
+        BOOL hide = atomic_load(&overlayHidden);
+        // Only the fresh GPU completion path can reveal a snapshot. Keep its display link running.
+        if (snapshotActive()) overlay.opacity = 0;
+        else overlay.hidden = hide || standardStopped();
         [CATransaction commit];
     });
 }
@@ -603,7 +635,7 @@ static void attachOverlay(CAMetalLayer *game) {
         o.device = game.device;
         matchGameColor(o, game);
         o.framebufferOnly = NO;
-        o.drawableSize = game.drawableSize;
+        o.drawableSize = snapshotActive() ? CGSizeMake(fgWidth, fgHeight) : game.drawableSize;
         o.contentsScale = game.contentsScale;
         o.contentsGravity = game.contentsGravity;
         o.displaySyncEnabled = game.displaySyncEnabled;
@@ -613,12 +645,21 @@ static void attachOverlay(CAMetalLayer *game) {
         o.autoresizingMask = kCALayerWidthSizable | kCALayerHeightSizable;
         [CATransaction begin];
         [CATransaction setDisableActions:YES];
+        if (snapshotActive()) o.opacity = 0; // reveal only after the display GPU writes a fresh frame
+        else if (standardStopped()) o.hidden = YES;
         [game addSublayer:o];
         [CATransaction commit];
         overlay = o;
+        if (snapshotActive()) {
+            atomic_store(&overlayPointsWide, o.bounds.size.width);
+            int attaching = 1;
+            if (!atomic_compare_exchange_strong(&overlayState, &attaching, 2)) { [o removeFromSuperlayer]; return; }
+        }
         startDisplayLink(o);
-        atomic_store(&overlayState, 2);
-        updateScaler();
+        if (!snapshotActive()) {
+            atomic_store(&overlayState, 2);
+            updateScaler();
+        }
         lsfg_log(@"overlay attached: %.0fx%.0f on %@", o.drawableSize.width, o.drawableSize.height, NSStringFromClass([game class]));
     });
 }
@@ -674,6 +715,7 @@ static BOOL overlayOnGameLayer(void) {
 // the overlay's drawable has the window's real pixel size and the game's frames are upscaled into it; otherwise it
 // has the frames' own size.
 static void updateScaler(void) {
+    if (snapshotActive() || standardStopped()) return;
     CAMetalLayer *o = overlay;
     if (traceOn()) lsfg_log(@"trace scaler: overlay %@ state %d frames %lux%lu, wanted %d (bridge %d, mode %d), bounds %@ scale %.1f",
                             o, atomic_load(&overlayState), (unsigned long)fgWidth, (unsigned long)fgHeight, scalerWanted(), scaleAvailable,
@@ -744,6 +786,7 @@ static BOOL traceOn(void) { static int on = -1; if (on < 0) on = envOn("LSFG_TRA
 // overlay's 3 drawables capped 4x at ~60 fps or dropped every frame.)
 typedef struct { int slot; int index; CFTimeInterval at; } QueuedFrame; // index == -1: real frame
 enum { kQueueCapacity = 64 };
+_Static_assert(kQueueCapacity >= kSlots * (1 + kMaxGenerated), "each reserved slot must fit in the display queue");
 static QueuedFrame frameQueue[kQueueCapacity];
 static int queueHead, queueCount;
 static int slotRemaining[kSlots];               // frames of a slot not yet shown or skipped
@@ -755,7 +798,15 @@ static _Atomic double linkTarget, linkInterval;
 
 // A frame is done (shown and copied, or skipped). The slot's textures are reusable after its last.
 static void releaseFrameLocked(QueuedFrame f) {
-    if (--slotRemaining[f.slot] == 0) dispatch_semaphore_signal(slotsFree);
+    if (--slotRemaining[f.slot] != 0) return;
+    if (snapshotActive()) releaseSnapshotSlot(f.slot);
+    else dispatch_semaphore_signal(slotsFree);
+}
+
+static void releaseFrame(QueuedFrame f) {
+    os_unfair_lock_lock(&queueLock);
+    releaseFrameLocked(f);
+    os_unfair_lock_unlock(&queueLock);
 }
 
 // The display's real refresh interval: Low Power Mode caps ProMotion displays at 60 Hz while still
@@ -777,7 +828,9 @@ static double effectiveRefresh(void) {
 
 // Frame generation stepped aside because the game runs too fast for generated frames (fgShouldRun).
 static _Atomic bool fgSteppedAside;
-static BOOL fgShowing(void) { return (atomic_load(&fgOn) && !atomic_load(&fgSteppedAside)) || overlayWanted(); }
+static BOOL fgShowing(void) {
+    return !standardStopped() && ((atomic_load(&fgOn) && !atomic_load(&fgSteppedAside)) || overlayWanted());
+}
 static BOOL fgRunLSFG;   // this frame: frame generation runs (otherwise frames are only captured, for scaling)
 
 // Display times follow a steady cadence: each frame continues from the previous real frame's
@@ -785,6 +838,13 @@ static BOOL fgRunLSFG;   // this frame: frame generation runs (otherwise frames 
 // "now" when frames arrive too late, and never runs far ahead (bounded latency).
 static CFTimeInterval lastRealTarget;
 static double adaptiveBuffer; // seconds; see presentSlot
+static uint64_t snapshotEpoch; // under queueLock; invalidation discards queued and late presentations
+static CFTimeInterval snapshotSourceTimes[kSlots]; // immutable while a queued or dequeued frame owns the slot
+static const CFTimeInterval kSnapshotFreshness = 0.15;
+static void stopSnapshot(NSString *reason);
+static void snapshotDisplayCompleted(uint64_t epoch, CFTimeInterval sourceTime);
+static void snapshotDidPresent(uint64_t epoch, CFTimeInterval sourceTime, CFTimeInterval time, BOOL generated);
+static BOOL snapshotTextureMatches(id<MTLTexture> texture, id<MTLTexture> real);
 static void presentSlot(int slot, int generated, CFTimeInterval completedAt) {
     CFTimeInterval period = MIN(frameInterval > 0 ? frameInterval : 1.0 / 30, 0.1);
     // Show only as many frames per real frame as the display can: Low Power Mode caps ProMotion
@@ -802,7 +862,7 @@ static void presentSlot(int slot, int generated, CFTimeInterval completedAt) {
     // but one be skipped), the buffer grows by how late it was, up to 30 ms; while frames arrive in
     // time it shrinks back by 0.1 ms per real frame. On the Metal 4 path, where LSFG starts only
     // once the game's whole frame is done, 8 ms showed half the frames at 4x and 20 ms nearly all.
-    double minBuffer = config.bufferMs / 1000.0; // read every frame: changes apply live
+    double minBuffer = presenterSettings()->bufferMs / 1000.0;
     if (adaptiveBuffer < minBuffer) adaptiveBuffer = minBuffer;
     // Earliest a new frame can appear: the refresh after the link's latest one.
     double target = atomic_load(&linkTarget);
@@ -862,6 +922,7 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
     BOOL found = NO;
     QueuedFrame show = {0};
     os_unfair_lock_lock(&queueLock);
+    uint64_t epoch = snapshotEpoch;
     while (queueCount > 0 && frameQueue[queueHead].at <= due) {
         if (found) releaseFrameLocked(show); // superseded before it reached the screen
         show = frameQueue[queueHead];
@@ -871,22 +932,39 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
     }
     os_unfair_lock_unlock(&queueLock);
     if (!found) return; // nothing new: the previous frame stays on screen
+    const BOOL snapshot = snapshotActive();
+    const HookConfig *settings = presenterSettings();
+    if (standardStopped()) { releaseFrame(show); return; }
+    CFTimeInterval sourceTime = snapshot ? snapshotSourceTimes[show.slot] : 0;
+    if (snapshot && (atomic_load(&overlayState) != 2 ||
+                                CACurrentMediaTime() - sourceTime > kSnapshotFreshness)) {
+        releaseFrame(show);
+        return;
+    }
 
     id<CAMetalDrawable> drawable = update.drawable;
     id<MTLTexture> frame = show.index < 0 ? realRing[show.slot] : genRing[show.slot][show.index], dst = drawable.texture;
     ScaleCtx *sc = atomic_load(&scaleCurrent);
     const BOOL scaled = sc && (int)dst.width == sc->canvasW && (int)dst.height == sc->canvasH &&
                         (int)frame.width == sc->inW && (int)frame.height == sc->inH;
+    if (snapshot && !snapshotTextureMatches(dst, frame)) {
+        if (dst) stopSnapshot(@"display drawable size, device or format changed");
+        releaseFrame(show);
+        return;
+    }
     if (!scaled && (dst.width != frame.width || dst.height != frame.height)) {
         // the overlay is being resized for a scaling change: wait for its new size (or upscaler)
         if (!atomic_exchange(&scaleUpdateQueued, true)) dispatch_async(dispatch_get_main_queue(), ^{ updateScaler(); });
-        os_unfair_lock_lock(&queueLock);
-        releaseFrameLocked(show);
-        os_unfair_lock_unlock(&queueLock);
+        releaseFrame(show);
         return;
     }
     id<MTLCommandBuffer> cb = [presentQueue commandBuffer];
-    const int timing = config.hud ? timingSlot(cb.device, kTimingDisplay) : -1;
+    if (snapshot && !cb) {
+        stopSnapshot(@"display command buffer unavailable");
+        releaseFrame(show);
+        return;
+    }
+    const int timing = settings->hud ? timingSlot(cb.device, kTimingDisplay) : -1;
     if (timing >= 0) timingBracket(cb, timing, NO, nil);
     if (scaled) {
         if (sc->outW < sc->canvasW || sc->outH < sc->canvasH) {   // letterbox: black around the picture
@@ -900,25 +978,35 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
         lss.encode(sc->ctx, (__bridge const void *)cb, (__bridge const void *)frame, (__bridge const void *)dst, sc->outX, sc->outY);
     } else {
         id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (snapshot && !blit) {
+            stopSnapshot(@"display blit encoder unavailable");
+            releaseFrame(show);
+            return;
+        }
         [blit copyFromTexture:frame toTexture:dst];
         [blit endEncoding];
     }
-    const float badge = badgeAlpha();
-    if (show.index < 0) captureEncode(kCaptureFinal, cb, dst, overlay.colorspace);   // a plan's frames: as shown, before the HUD
-    if (config.hud || badge > 0) {
+    const float badge = snapshot ? 0 : badgeAlpha();
+    if (!snapshot && show.index < 0) captureEncode(kCaptureFinal, cb, dst, overlay.colorspace);   // a plan's frames: as shown, before the HUD
+    if (settings->hud || badge > 0) {
         const double points = atomic_load(&overlayPointsWide);
         const float pixelsPerPoint = points > 0 ? (float)(dst.width / points) : 1.0f;
         static bool logged;
         if (!logged) { logged = true; lsfg_log(@"HUD: drawing on %lux%lu at %.2f px/pt", (unsigned long)dst.width, (unsigned long)dst.height, pixelsPerPoint); }
-        lsfgHudEncode(cb, dst, pixelsPerPoint * config.hudScale, config.hud, badge, 40 / config.hudScale);   // 40 pt whatever the HUD's size
+        lsfgHudEncode(cb, dst, pixelsPerPoint * settings->hudScale, settings->hud, badge, 40 / settings->hudScale);   // 40 pt whatever the HUD's size
     }
     if (timing >= 0) timingBracket(cb, timing, YES, dst);
     trackPresented(drawable);
+    if (snapshot) [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        snapshotDidPresent(epoch, sourceTime, shown.presentedTime, show.index >= 0);
+    }];
     [cb presentDrawable:drawable];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        os_unfair_lock_lock(&queueLock);
-        releaseFrameLocked(show);
-        os_unfair_lock_unlock(&queueLock);
+        if (snapshot) {
+            if (done.status != MTLCommandBufferStatusCompleted) stopSnapshot(@"display command buffer failed");
+            else if (atomic_load(&overlayHidden)) snapshotDisplayCompleted(epoch, sourceTime);
+        }
+        releaseFrame(show);    // submission alone does not finish the GPU's read
     }];
     [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
         // the pass's own GPU time when it has timestamps, else the command buffer's span
@@ -937,7 +1025,7 @@ static void timingBracket(id<MTLCommandBuffer> cb, int slot, BOOL after, id<MTLT
         }
     }];
     // Back on after being switched off: reveal the overlay once it holds a fresh frame.
-    if (atomic_load(&overlayHidden) && fgShowing())
+    if (!snapshot && atomic_load(&overlayHidden) && fgShowing())
         [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { if (fgShowing()) setOverlayHidden(NO); }];
     [cb commit];
     if (show.index >= 0) bump(kGenerated);
@@ -1250,6 +1338,524 @@ static void flushPendingMetal4(id<MTLTexture> texture) {
     if (target) fgEncodeMetal4(queue, target);
 }
 
+// Match the acquisition, not just the reusable texture pointer. A recorded command buffer
+// may outlive the acquisition it targeted. Never keep the drawable wrapper alive here.
+@interface LSFGMetal4Acquisition : NSObject {
+@public
+    __weak id<CAMetalDrawable> drawable;
+    __weak CAMetalLayer *layer;
+    __weak id<MTLTexture> texture;
+    uint64_t sequence; // missing acquisitions leave a gap in FG history
+    // Protected by pendingLock. A second observed access queue makes ownership ambiguous.
+    __weak id<MTL4CommandQueue> writer;
+    BOOL waited, submitted, ambiguous, finished;
+}
+@end
+@implementation LSFGMetal4Acquisition
+@end
+static char kCopyAcquisitionKey;
+static _Atomic uint64_t snapshotSequence;
+
+static void rememberMetal4Acquisition(CAMetalLayer *layer, id<CAMetalDrawable> drawable, id<MTLTexture> texture) {
+    if (!texture) return;
+    LSFGMetal4Acquisition *frame = [LSFGMetal4Acquisition new];
+    frame->drawable = drawable;
+    frame->layer = layer;
+    frame->texture = texture;
+    frame->sequence = atomic_fetch_add(&snapshotSequence, 1) + 1;
+    os_unfair_lock_lock(&pendingLock);
+    objc_setAssociatedObject(texture, &kCopyAcquisitionKey, frame, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    os_unfair_lock_unlock(&pendingLock);
+}
+
+static void noteSameQueuePass(id buffer, id<MTLTexture> target) {
+    os_unfair_lock_lock(&pendingLock);
+    LSFGMetal4Acquisition *frame = objc_getAssociatedObject(target, &kCopyAcquisitionKey);
+    if (frame && !frame->finished) {
+        NSMutableSet *frames = objc_getAssociatedObject(buffer, &kCopyAcquisitionKey);
+        if (!frames) {
+            frames = [NSMutableSet set];
+            objc_setAssociatedObject(buffer, &kCopyAcquisitionKey, frames, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        [frames addObject:frame];
+    }
+    os_unfair_lock_unlock(&pendingLock);
+}
+
+static BOOL hasMetal4DrawableAccess(id<MTLTexture> texture) {
+    os_unfair_lock_lock(&pendingLock);
+    LSFGMetal4Acquisition *frame = objc_getAssociatedObject(texture, &kCopyAcquisitionKey);
+    BOOL observed = frame && (frame->waited || frame->submitted);
+    os_unfair_lock_unlock(&pendingLock);
+    return observed;
+}
+
+// Metal requires every queue targeting the drawable to wait before committing its writes.
+static void noteDrawableQueue(LSFGMetal4Acquisition *frame, id<MTL4CommandQueue> queue) {
+    if (!frame->waited && !frame->submitted) frame->writer = queue;
+    else if (frame->writer != queue) frame->ambiguous = YES;
+}
+
+static void noteSameQueueWait(id<MTL4CommandQueue> queue, id<CAMetalDrawable> drawable) {
+    id<MTLTexture> texture = drawable.texture;
+    if (!texture) return;
+    os_unfair_lock_lock(&pendingLock);
+    LSFGMetal4Acquisition *frame = objc_getAssociatedObject(texture, &kCopyAcquisitionKey);
+    BOOL lateCompetition = NO;
+    if (frame && frame->drawable == drawable) {
+        noteDrawableQueue(frame, queue);
+        frame->waited = YES;
+        lateCompetition = frame->finished && frame->ambiguous;
+    }
+    os_unfair_lock_unlock(&pendingLock);
+    if (lateCompetition && snapshotActive()) stopSnapshot(@"another Metal 4 queue accessed the drawable");
+}
+
+static void noteSameQueueSubmit(id<MTL4CommandQueue> queue, id buffer) {
+    os_unfair_lock_lock(&pendingLock);
+    NSSet<LSFGMetal4Acquisition *> *frames = objc_getAssociatedObject(buffer, &kCopyAcquisitionKey);
+    if (frames) objc_setAssociatedObject(buffer, &kCopyAcquisitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    BOOL lateCompetition = NO;
+    for (LSFGMetal4Acquisition *frame in frames) {
+        id<MTLTexture> texture = frame->texture;
+        if (!texture || objc_getAssociatedObject(texture, &kCopyAcquisitionKey) != frame) continue;
+        noteDrawableQueue(frame, queue);
+        frame->submitted = YES;
+        lateCompetition |= frame->finished && frame->ambiguous;
+    }
+    os_unfair_lock_unlock(&pendingLock);
+    if (lateCompetition && snapshotActive()) stopSnapshot(@"another Metal 4 queue submitted a drawable write");
+}
+
+static id<MTL4CommandAllocator> snapshotAllocators[kSlots];
+static id<MTL4CommandBuffer> snapshotBuffers[kSlots];
+static id<MTLResidencySet> snapshotResidency;
+static _Atomic int snapshotState;     // 0 idle, 1 allocating, 2 ready, -1 failed
+static _Thread_local BOOL snapshotCommit;
+static __weak CAMetalLayer *snapshotLayer;
+// Written during setup, then the serial presenter alone encodes and advances this context.
+static void *snapshotFGContext;
+static id<MTLCommandQueue> snapshotFGQueue;
+static __weak id<MTL4CommandQueue> snapshotWriter;
+static BOOL snapshotFGInFlight;
+static uint64_t snapshotNewest, snapshotFGLastInput;
+static CFTimeInterval snapshotSourceTime, snapshotRevealAt, snapshotLastShown;
+static BOOL snapshotRevealPending; // presenter only; at most one main-queue reveal even across invalidations
+static int snapshotFGWarmup = 2;
+
+// Caller holds queueLock. A dequeued frame remains owned by the display link.
+static void drainSnapshotQueueLocked(void) {
+    while (queueCount) {
+        releaseFrameLocked(frameQueue[queueHead]);
+        queueHead = (queueHead + 1) % kQueueCapacity;
+        queueCount--;
+    }
+}
+
+// Presenter only. A dequeued frame stays with the display link until its GPU read completes.
+static void invalidateSnapshotOutput(void) {
+    snapshotFGWarmup = 2; // refill the bridge's two preceding history positions before exposing output
+    snapshotRevealAt = snapshotLastShown = 0;
+    lastRealTarget = 0;
+    os_unfair_lock_lock(&queueLock);
+    snapshotEpoch++;
+    drainSnapshotQueueLocked();
+    os_unfair_lock_unlock(&queueLock);
+    setOverlayHidden(YES);
+}
+
+static void retireSnapshotFGContext(void) {
+    if (snapshotFGInFlight || !snapshotFGContext) return;
+    bridge.destroy(snapshotFGContext);
+    snapshotFGContext = NULL;
+}
+
+static void stopSnapshot(NSString *reason) {
+    if (atomic_exchange(&overlayState, -1) == -1) return;
+    setOverlayHidden(YES);
+    lsfg_log(@"Metal 4 snapshot presenter stopped: %@ (restart the game)", reason);
+    if (atomic_load(&snapshotState) == 2) dispatch_async(presenter, ^{
+        invalidateSnapshotOutput();
+        retireSnapshotFGContext();
+    });
+}
+
+static void stopStandardForMetal4(void) {
+    // The standard renderer may still own slots or have GPU work in flight. Don't switch it live.
+    int path = kPresenterStandard;
+    if (!atomic_compare_exchange_strong(&presenterPath, &path, kPresenterStandardStopped)) return;
+    setOverlayHidden(YES);
+    lsfg_log(@"Metal 4 snapshots cannot take over an active Metal 3 presenter; leaving the game visible");
+}
+
+static void snapshotDisplayCompleted(uint64_t epoch, CFTimeInterval sourceTime) {
+    dispatch_async(presenter, ^{
+        CFTimeInterval now = CACurrentMediaTime();
+        if (epoch != snapshotEpoch || atomic_load(&overlayState) != 2 || snapshotRevealPending ||
+            !atomic_load(&overlayHidden) || now - sourceTime > kSnapshotFreshness) return;
+        // A transparent layer may not receive presentation feedback. Ask for one reveal,
+        // but start the feedback deadline only after the main thread applies it.
+        snapshotRevealPending = YES;
+        atomic_store(&overlayHidden, false);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [CATransaction begin];
+            [CATransaction setDisableActions:YES];
+            os_unfair_lock_lock(&queueLock);
+            BOOL reveal = epoch == snapshotEpoch && atomic_load(&overlayState) == 2 &&
+                          !atomic_load(&overlayHidden) && CACurrentMediaTime() - sourceTime <= kSnapshotFreshness;
+            if (reveal) overlay.opacity = 1;
+            os_unfair_lock_unlock(&queueLock);
+            [CATransaction commit];
+            CFTimeInterval revealedAt = reveal ? CACurrentMediaTime() : 0;
+            dispatch_async(presenter, ^{
+                snapshotRevealPending = NO;
+                if (epoch != snapshotEpoch || atomic_load(&overlayState) != 2 || atomic_load(&overlayHidden)) return;
+                if (revealedAt > 0) snapshotRevealAt = revealedAt;
+                else setOverlayHidden(YES); // stale before reveal; a fresh GPU completion can retry
+            });
+        });
+    });
+}
+
+static void snapshotDidPresent(uint64_t epoch, CFTimeInterval sourceTime, CFTimeInterval time, BOOL generated) {
+    if (time <= 0) return;
+    dispatch_async(presenter, ^{
+        if (epoch != snapshotEpoch || atomic_load(&overlayState) != 2 || snapshotRevealAt == 0 ||
+            time < snapshotRevealAt || time <= snapshotLastShown || CACurrentMediaTime() - sourceTime > kSnapshotFreshness) return;
+        if (generated) bump(kSnapshotFGPresented);
+        snapshotLastShown = time;
+    });
+}
+
+static BOOL snapshotTextureMatches(id<MTLTexture> texture, id<MTLTexture> real) {
+    return texture && texture.device == real.device && texture.pixelFormat == real.pixelFormat &&
+           texture.width == real.width && texture.height == real.height;
+}
+
+// Keep only the newest unread real snapshot when no generated frames are being shown.
+static void publishSnapshotReal(int slot, CFTimeInterval sourceTime) {
+    os_unfair_lock_lock(&queueLock);
+    if (atomic_load(&overlayState) == 2) {
+        drainSnapshotQueueLocked();
+        snapshotSourceTimes[slot] = sourceTime;
+        slotRemaining[slot] = 1;
+        frameQueue[queueHead] = (QueuedFrame){ slot, -1, 0 };
+        queueCount = 1;
+    } else releaseSnapshotSlot(slot);
+    os_unfair_lock_unlock(&queueLock);
+}
+
+static BOOL snapshotFrameFits(double refreshes) {
+    CFTimeInterval target = atomic_load(&linkTarget);
+    if (target <= 0 || CACurrentMediaTime() - target > kSnapshotFreshness) return NO;
+    double refresh = effectiveRefresh();
+    if (refresh <= 0) refresh = atomic_load(&screenRefresh);
+    return refresh > 0 && frameInterval >= refreshes * refresh;
+}
+
+// A successful MTL4 completion hands off a private slot, never a drawable. There is at most
+// one Metal 3 FG buffer in flight: its completion owns the slot and all shared bridge history
+// until the GPU is finished. No wait is encoded or performed on the game's queue.
+static void consumeSnapshot(int slot, uint64_t sequence, CFTimeInterval sourceTime) {
+    dispatch_async(presenter, ^{
+        CFTimeInterval dt = sourceTime - snapshotSourceTime;
+        if (sequence <= snapshotNewest || atomic_load(&overlayState) == -1 || (snapshotNewest && dt <= 0)) {
+            releaseSnapshotSlot(slot);
+            return;
+        }
+        if (sequence == snapshotNewest + 1 && dt > 0 && dt <= kSnapshotFreshness)
+            frameInterval = frameInterval > 0 ? frameInterval * 0.8 + dt * 0.2 : dt;
+        else if (dt > kSnapshotFreshness)
+            frameInterval = 0;
+        snapshotNewest = sequence;
+        snapshotSourceTime = sourceTime;
+        if (CACurrentMediaTime() - sourceTime > kSnapshotFreshness) {
+            releaseSnapshotSlot(slot);
+            return;
+        }
+        CAMetalLayer *game = snapshotLayer;
+        if (!game || game != fgLayer) {
+            stopSnapshot(@"game layer changed");
+            releaseSnapshotSlot(slot);
+            return;
+        }
+        int state = atomic_load(&overlayState);
+        if (state == 0) attachOverlay(game);
+        if (!snapshotConfig.enabled) {
+            publishSnapshotReal(slot, sourceTime);
+            return;
+        }
+
+        BOOL aside = !snapshotFrameFits(atomic_load(&fgSteppedAside) ? 1.6 : 1.5);
+        atomic_store(&fgSteppedAside, aside);
+        if (aside) {
+            if (snapshotFGLastInput) {
+                invalidateSnapshotOutput();
+                snapshotFGLastInput = 0;
+            }
+            if (snapshotConfig.hud) publishSnapshotReal(slot, sourceTime);
+            else releaseSnapshotSlot(slot);
+            return;
+        }
+        if (snapshotFGInFlight) {
+            releaseSnapshotSlot(slot);
+            return;
+        }
+        if (snapshotFGLastInput && sequence != snapshotFGLastInput + 1) invalidateSnapshotOutput();
+        snapshotFGLastInput = sequence;
+
+        id<MTLTexture> real = realRing[slot];
+        id<MTLTexture> input = (__bridge id<MTLTexture>)bridge.input(snapshotFGContext);
+        id<MTLCommandBuffer> cb = [snapshotFGQueue commandBuffer];
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!snapshotTextureMatches(input, real) || !blit) {
+            if (blit) [blit endEncoding];
+            stopSnapshot(@"FG input or blit encoder unavailable");
+            releaseSnapshotSlot(slot);
+            return;
+        }
+        [blit copyFromTexture:real toTexture:input];
+        [blit endEncoding];
+        int count = bridge.encode(snapshotFGContext, (__bridge const void *)cb);
+        if (count < 0 || (count != 0 && count != snapshotConfig.multiplier - 1)) {
+            stopSnapshot(@"bridge encode failed or returned an unexpected output count");
+            releaseSnapshotSlot(slot); // the abandoned buffer was not committed
+            return;
+        }
+        const BOOL priming = snapshotFGWarmup > 0;
+        int generated = priming ? 0 : count;
+        if (generated) {
+            blit = [cb blitCommandEncoder];
+            id<MTLTexture> output = blit ? (__bridge id<MTLTexture>)bridge.output(snapshotFGContext, 0) : nil;
+            id<MTLTexture> destination = genRing[slot][0];
+            BOOL valid = blit && snapshotTextureMatches(output, real) && snapshotTextureMatches(destination, real);
+            if (valid) [blit copyFromTexture:output toTexture:destination];
+            [blit endEncoding];
+            if (!valid) {
+                stopSnapshot(@"FG output or blit encoder unavailable");
+                releaseSnapshotSlot(slot);
+                return;
+            }
+        }
+        captureEncode(kCaptureGame, cb, real, game.colorspace);
+        snapshotFGInFlight = YES;
+        uint64_t epoch = snapshotEpoch;
+        [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            BOOL completed = done.status == MTLCommandBufferStatusCompleted;
+            dispatch_async(presenter, ^{
+                snapshotFGInFlight = NO;
+                if (!completed) stopSnapshot(@"FG command buffer failed");
+                if (atomic_load(&overlayState) == -1) {
+                    retireSnapshotFGContext();
+                    releaseSnapshotSlot(slot);
+                    return;
+                }
+                CFTimeInterval now = CACurrentMediaTime();
+                if (epoch == snapshotEpoch && now - sourceTime <= kSnapshotFreshness) {
+                    if (priming) snapshotFGWarmup--;
+                    if (generated && atomic_load(&overlayState) == 2 && snapshotFrameFits(1.5)) {
+                        snapshotSourceTimes[slot] = sourceTime;
+                        presentSlot(slot, generated, now); // queueLock transfers ownership to the display link
+                        return;
+                    }
+                    if (snapshotConfig.hud) {
+                        publishSnapshotReal(slot, sourceTime);
+                        return;
+                    }
+                } else if (epoch == snapshotEpoch) {
+                    invalidateSnapshotOutput();
+                }
+                releaseSnapshotSlot(slot);
+            });
+        }];
+        [cb commit];
+    });
+}
+
+static void prepareMetal4Snapshots(id<MTLDevice> device, id<MTLTexture> source, CAMetalLayer *layer,
+                                   id<MTL4CommandQueue> writer) {
+    int idle = 0;
+    if (!atomic_compare_exchange_strong(&snapshotState, &idle, 1)) return;
+    NSUInteger width = source.width, height = source.height;
+    MTLPixelFormat format = source.pixelFormat;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+        BOOL ready = residency != nil;
+        if (ready) allocateRings(device, width, height, format, snapshotConfig.enabled ? snapshotConfig.multiplier : 1);
+        for (int i = 0; ready && i < kSlots; i++) {
+            snapshotAllocators[i] = [device newCommandAllocator];
+            snapshotBuffers[i] = [device newCommandBuffer];
+            ready = realRing[i] && snapshotAllocators[i] && snapshotBuffers[i] && (!snapshotConfig.enabled || genRing[i][0]);
+            if (ready) [residency addAllocation:realRing[i]];
+        }
+        if (ready) {
+            preparePresenter(device);
+            ready = presentQueue != nil;
+        }
+        if (ready && snapshotConfig.enabled) {
+            snapshotFGQueue = [device newCommandQueue];
+            char error[512] = {0};
+            if (snapshotFGQueue)
+                snapshotFGContext = bridge.create((__bridge const void *)device, (int)width, (int)height,
+                    (unsigned)format, snapshotConfig.multiplier, snapshotConfig.flowScale, snapshotConfig.performance, error, sizeof error);
+            ready = snapshotFGContext != NULL;
+            if (!ready) lsfg_log(@"Metal 4 snapshot FG unavailable: %s", snapshotFGQueue ? error : "no FG command queue");
+        }
+        if (!ready) {
+            for (int i = 0; i < kSlots; i++) {
+                snapshotBuffers[i] = nil;
+                snapshotAllocators[i] = nil;
+                realRing[i] = nil;
+                genRing[i][0] = nil;
+            }
+            snapshotFGQueue = nil;
+            atomic_store(&snapshotState, -1);
+            lsfg_log(@"Metal 4 same-queue snapshot resources unavailable");
+            return;
+        }
+
+        [residency commit];
+        snapshotResidency = residency;
+        snapshotLayer = layer;
+        snapshotWriter = writer;
+        fgWidth = width; fgHeight = height;
+        // If either pipeline stops producing, uncover the game instead of showing stale output.
+        static dispatch_source_t watchdog;
+        watchdog = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, presenter);
+        dispatch_source_set_timer(watchdog, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC),
+                                  50 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(watchdog, ^{
+            if (atomic_load(&overlayState) == -1) {
+                retireSnapshotFGContext();
+                dispatch_source_cancel(watchdog);
+                return;
+            }
+            CAMetalLayer *game = snapshotLayer;
+            if (!game || game != fgLayer) { stopSnapshot(@"game layer changed"); return; }
+            CFTimeInterval now = CACurrentMediaTime();
+            CFTimeInterval lastFeedback = snapshotLastShown > 0 ? snapshotLastShown : snapshotRevealAt;
+            if (lastFeedback > 0 && now - lastFeedback > kSnapshotFreshness) invalidateSnapshotOutput();
+        });
+        atomic_store(&snapshotState, 2);
+        dispatch_resume(watchdog);
+    });
+}
+
+static void snapshotMetal4(id<MTL4CommandQueue> queue, id<MTLTexture> source, CAMetalLayer *layer,
+                           LSFGMetal4Acquisition *frame, CFTimeInterval sourceTime) {
+    int state = atomic_load(&snapshotState);
+    if (atomic_load(&presenterPath) == kPresenterStandard) stopStandardForMetal4();
+    if (state < 0 || atomic_load(&overlayState) == -1 || standardStopped()) return;
+    id<MTLDevice> device = source.device;
+    if (!layer || layer != fgLayer || !device || queue.device != device || layer.device != device || layer.framebufferOnly ||
+        layer.pixelFormat != source.pixelFormat || source.textureType != MTLTextureType2D ||
+        source.sampleCount != 1 || source.mipmapLevelCount != 1 ||
+        ![queue respondsToSelector:@selector(commit:count:options:)] ||
+        ![queue respondsToSelector:@selector(waitForDrawable:)]) {
+        if (state == 2) stopSnapshot(@"game drawable, layer or queue no longer supports snapshots");
+        return;
+    }
+    id<MTLResidencySet> layerResidency = layer.residencySet;
+    if (layerResidency.device != device) {
+        if (state == 2) stopSnapshot(@"game layer residency changed");
+        return;
+    }
+    if (!snapshotActive()) {
+        int path = kPresenterUnselected;
+        if (!atomic_compare_exchange_strong(&presenterPath, &path, kPresenterSnapshot)) {
+            stopStandardForMetal4();
+            return;
+        }
+        atomic_store(&overlayHidden, true);
+        lsfg_log(@"Metal 4 same-queue snapshots active (%s)", snapshotConfig.enabled ? "2x FG" : "HUD only");
+    }
+    if (state == 0) prepareMetal4Snapshots(device, source, layer, queue);
+    if (state != 2) return;
+    if (layer != snapshotLayer || queue != snapshotWriter || !snapshotTextureMatches(source, realRing[0])) {
+        stopSnapshot(@"game layer, writer queue or drawable size, device or format changed");
+        return;
+    }
+
+    int slot = 0;
+    for (; slot < kSlots; slot++) {
+        unsigned bit = 1U << slot;
+        if (!(atomic_fetch_or(&snapshotSlots, bit) & bit)) break;
+    }
+    if (slot == kSlots) return;
+
+    id<MTL4CommandAllocator> allocator = snapshotAllocators[slot];
+    id<MTL4CommandBuffer> buffer = snapshotBuffers[slot];
+    [buffer beginCommandBufferWithAllocator:allocator];
+    [buffer useResidencySet:layerResidency];
+    [buffer useResidencySet:snapshotResidency];
+    id<MTL4ComputeCommandEncoder> encoder = [buffer computeCommandEncoder];
+    if (encoder) {
+        [encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+        [encoder copyFromTexture:source toTexture:realRing[slot]];
+        [encoder endEncoding];
+    }
+    [buffer endCommandBuffer];
+    os_unfair_lock_lock(&pendingLock);
+    BOOL stillMatched = objc_getAssociatedObject(source, &kCopyAcquisitionKey) == frame && !frame->ambiguous;
+    os_unfair_lock_unlock(&pendingLock);
+    if (!encoder || !stillMatched || atomic_load(&overlayState) == -1) {
+        [allocator reset]; // Nothing was submitted.
+        releaseSnapshotSlot(slot);
+        stopSnapshot(encoder ? @"drawable acquisition or writer changed before copy" : @"snapshot copy encoder unavailable");
+        return;
+    }
+    const uint64_t sequence = frame->sequence;
+    MTL4CommitOptions *options = [MTL4CommitOptions new];
+    [options addFeedbackHandler:^(id<MTL4CommitFeedback> feedback) {
+        // Hold the GPU resources, not the drawable wrapper, until the read completes.
+        (void)source;
+        (void)layerResidency;
+        [allocator reset];
+        if (feedback.error) {
+            stopSnapshot(@"snapshot command buffer failed");
+            releaseSnapshotSlot(slot);
+        } else consumeSnapshot(slot, sequence, sourceTime);
+    }];
+    // Submit on the writer queue before the hook calls the game's original signalDrawable:.
+    snapshotCommit = YES;
+    [queue commit:&buffer count:1 options:options];
+    snapshotCommit = NO;
+}
+
+// A present without signal retires the acquisition without scheduling GPU work.
+static void finishSameQueueAcquisition(id<MTL4CommandQueue> queue, id<CAMetalDrawable> drawable) {
+    id<MTLTexture> texture = drawable.texture;
+    CAMetalLayer *layer = drawable.layer;
+    os_unfair_lock_lock(&pendingLock);
+    LSFGMetal4Acquisition *frame = texture ? objc_getAssociatedObject(texture, &kCopyAcquisitionKey) : nil;
+    BOOL known = frame && frame->drawable == drawable;
+    BOOL current = known && !frame->finished;
+    BOOL match = current && queue && frame->submitted && !frame->ambiguous && frame->writer == queue && layer == frame->layer;
+    BOOL uncertain = current || (queue && !known && layer && layer == fgLayer);
+    BOOL observedMetal4 = current ? (queue != nil || frame->waited || frame->submitted) : uncertain;
+    if (current) frame->finished = YES;
+    uint64_t sequence = match ? frame->sequence : 0;
+    CFTimeInterval sourceTime = match ? CACurrentMediaTime() : 0;
+    os_unfair_lock_unlock(&pendingLock);
+    if (!match) {
+        if (uncertain && snapshotActive())
+            stopSnapshot(@"cannot verify the drawable writer before presentation");
+        else if (observedMetal4) stopStandardForMetal4();
+        return;
+    }
+
+    // Concurrent signal hooks must not submit in reverse sequence order. Skip contention
+    // rather than waiting on another game thread (the original signal still runs).
+    static os_unfair_lock submitLock = OS_UNFAIR_LOCK_INIT;
+    static uint64_t lastAttempt;
+    if (!os_unfair_lock_trylock(&submitLock)) return;
+    if (sequence > lastAttempt) {
+        lastAttempt = sequence;
+        snapshotMetal4(queue, texture, layer, frame, sourceTime);
+    }
+    os_unfair_lock_unlock(&submitLock);
+}
+
 // Present hook for a game drawable. Returns YES if we took the frame over (it is shown on the
 // overlay instead): the drawable then goes back to the game without being presented.
 static BOOL fgPresent(id<CAMetalDrawable> real) {
@@ -1282,9 +1888,12 @@ static void installPresentHooks(void) {
                              k, (__bridge void *)[(id<CAMetalDrawable>)self texture], threadName(),
                              (__bridge void *)cb, cb ? (long)cb.status : -1L);
                 }
-                if (fgAvailable) flushPendingMetal4([(id<CAMetalDrawable>)self texture]); // no signalDrawable
-                if (fgAvailable && fgPresent(self)) return;
-                if ([(id<CAMetalDrawable>)self layer] != overlay) trackPresented(self);
+                if (snapshotRequested && fgAvailable) finishSameQueueAcquisition(nil, self);
+                if (!snapshotActive()) {
+                    if (!snapshotRequested && fgAvailable) flushPendingMetal4([(id<CAMetalDrawable>)self texture]); // no signalDrawable
+                    if (fgAvailable && fgPresent(self) && !standardStopped()) return;
+                    if ([(id<CAMetalDrawable>)self layer] != overlay) trackPresented(self);
+                }
                 ((void (*)(id, SEL))orig)(self, @selector(present));
             }
         };
@@ -1294,6 +1903,7 @@ static void installPresentHooks(void) {
             @autoreleasepool {
                 bump(kDrawablePresentAtTime);
                 describeDrawable(self, "drawable.presentAtTime");
+                if (snapshotRequested && fgAvailable) finishSameQueueAcquisition(nil, self);
                 ((void (*)(id, SEL, CFTimeInterval))orig)(self, @selector(presentAtTime:), t);
             }
         };
@@ -1303,6 +1913,7 @@ static void installPresentHooks(void) {
             @autoreleasepool {
                 bump(kDrawablePresentAfter);
                 describeDrawable(self, "drawable.presentAfterMinimumDuration");
+                if (snapshotRequested && fgAvailable) finishSameQueueAcquisition(nil, self);
                 ((void (*)(id, SEL, CFTimeInterval))orig)(self, @selector(presentAfterMinimumDuration:), d);
             }
         };
@@ -1337,11 +1948,15 @@ static void installPresentHooks(void) {
         return ^(id self, id d) {
             @autoreleasepool {
                 bump(kMTL4Signal);
+                static _Thread_local unsigned signalDepth;
+                BOOL outerSignal = snapshotRequested && signalDepth++ == 0;
                 if (conforms(object_getClass(d), drawable)) {
                     describeDrawable(d, "mtl4queue.signalDrawable");
-                    if (fgAvailable) flushPendingMetal4([(id<CAMetalDrawable>)d texture]);
+                    if (outerSignal && fgAvailable) finishSameQueueAcquisition(self, d);
+                    else if (!snapshotRequested && fgAvailable) flushPendingMetal4([(id<CAMetalDrawable>)d texture]);
                 }
                 ((void (*)(id, SEL, id))orig)(self, @selector(signalDrawable:), d);
+                if (snapshotRequested) signalDepth--;
             }
         };
     });
@@ -1349,7 +1964,11 @@ static void installPresentHooks(void) {
         return ^(id self, id d) {
             @autoreleasepool {
                 bump(kMTL4Wait);
+                static _Thread_local unsigned waitDepth;
+                BOOL outerWait = snapshotRequested && waitDepth++ == 0;
+                if (outerWait && fgAvailable && conforms(object_getClass(d), drawable)) noteSameQueueWait(self, d);
                 ((void (*)(id, SEL, id))orig)(self, @selector(waitForDrawable:), d);
+                if (snapshotRequested) waitDepth--;
             }
         };
     });
@@ -1360,7 +1979,7 @@ static void installPresentHooks(void) {
             // Runs for every render pass: free what the lookups autorelease (Wine's threads never drain).
             @autoreleasepool {
             id<MTLTexture> target = desc.colorAttachments[0].texture;
-            if (fgAvailable && isDrawableTexture(target))
+            if (fgAvailable && !snapshotActive() && !standardStopped() && isDrawableTexture(target))
                 objc_setAssociatedObject(self, &kDrawableTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             if (diagActive() && isDrawableTexture(target)) {
                 objc_setAssociatedObject(self, &kWritesDrawableKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1392,11 +2011,14 @@ static void installPresentHooks(void) {
                 id<MTLTexture> target = fgAvailable ? objc_getAssociatedObject(self, &kDrawableTargetKey) : nil;
                 if (target) {
                     objc_setAssociatedObject(self, &kDrawableTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    if (fgShouldRun()) fgEncode(self, target, nil);
+                    if ((!snapshotRequested || (!hasMetal4DrawableAccess(target) &&
+                        allowStandardEncode(atomic_load(&fgOn) || overlayWanted()))) && fgShouldRun()) fgEncode(self, target, nil);
                 }
                 // Every command buffer the game commits counts toward GPU busy time (ours don't).
                 id<MTLCommandQueue> owner = [(id<MTLCommandBuffer>)self commandQueue];
-                if (owner != presentQueue && owner != fgQueue)
+                BOOL internal = snapshotActive() ? atomic_load(&snapshotState) == 2 &&
+                                (owner == presentQueue || owner == snapshotFGQueue) : owner == presentQueue || owner == fgQueue;
+                if (!internal)
                     [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> done) {
                         addGpuSpan(done.GPUStartTime, done.GPUEndTime);
                     }];
@@ -1453,8 +2075,38 @@ static void installPresentHooks(void) {
     // Metal 4 (GPTK 4): MTL4 command buffers render into the drawable with an
     // MTL4RenderPassDescriptor; the frame is submitted with -[MTL4CommandQueue commit:count:].
     BOOL (^isMTL4CommandBuffer)(Class) = ^BOOL(Class c) { return conforms(c, @protocol(MTL4CommandBuffer)); };
-    void (^noteMTL4Pass)(id, MTL4RenderPassDescriptor *) = ^(id cb, MTL4RenderPassDescriptor *desc) {
+    if (snapshotRequested) {
+        // A game may re-record a buffer without committing the last recording.
+        hookAll(@selector(beginCommandBufferWithAllocator:), isMTL4CommandBuffer, ^id(IMP orig) {
+            return ^(id self, id allocator) {
+                objc_setAssociatedObject(self, &kCopyAcquisitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                ((void (*)(id, SEL, id))orig)(self, @selector(beginCommandBufferWithAllocator:), allocator);
+            };
+        });
+        hookAll(@selector(beginCommandBufferWithAllocator:options:), isMTL4CommandBuffer, ^id(IMP orig) {
+            return ^(id self, id allocator, id options) {
+                objc_setAssociatedObject(self, &kCopyAcquisitionKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+                ((void (*)(id, SEL, id, id))orig)(self, @selector(beginCommandBufferWithAllocator:options:), allocator, options);
+            };
+        });
+    }
+    void (^noteMTL4Pass)(id, id, MTL4RenderPassDescriptor *) = ^(id cb, id encoder, MTL4RenderPassDescriptor *desc) {
         @autoreleasepool {
+            if (snapshotRequested) {
+                if (!encoder || !fgAvailable) return;
+                for (NSUInteger i = 0; i < 8; i++) {
+                    MTLRenderPassColorAttachmentDescriptor *a = desc.colorAttachments[i];
+                    if (a.texture) noteSameQueuePass(cb, a.texture);
+                    if (a.resolveTexture) noteSameQueuePass(cb, a.resolveTexture);
+                }
+                MTLRenderPassDepthAttachmentDescriptor *depth = desc.depthAttachment;
+                MTLRenderPassStencilAttachmentDescriptor *stencil = desc.stencilAttachment;
+                if (depth.texture) noteSameQueuePass(cb, depth.texture);
+                if (depth.resolveTexture) noteSameQueuePass(cb, depth.resolveTexture);
+                if (stencil.texture) noteSameQueuePass(cb, stencil.texture);
+                if (stencil.resolveTexture) noteSameQueuePass(cb, stencil.resolveTexture);
+                return;
+            }
             id<MTLTexture> target = desc.colorAttachments[0].texture;
             if (!isDrawableTexture(target)) return;
             if (fgAvailable) objc_setAssociatedObject(cb, &kDrawableTargetKey, target, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1465,14 +2117,14 @@ static void installPresentHooks(void) {
     hookAll(@selector(renderCommandEncoderWithDescriptor:), isMTL4CommandBuffer, ^id(IMP orig) {
         return ^id(id self, MTL4RenderPassDescriptor *desc) {
             id enc = ((id (*)(id, SEL, id))orig)(self, @selector(renderCommandEncoderWithDescriptor:), desc);
-            noteMTL4Pass(self, desc);
+            noteMTL4Pass(self, enc, desc);
             return enc;
         };
     });
     hookAll(@selector(renderCommandEncoderWithDescriptor:options:), isMTL4CommandBuffer, ^id(IMP orig) {
         return ^id(id self, MTL4RenderPassDescriptor *desc, NSUInteger options) {
             id enc = ((id (*)(id, SEL, id, NSUInteger))orig)(self, @selector(renderCommandEncoderWithDescriptor:options:), desc, options);
-            noteMTL4Pass(self, desc);
+            noteMTL4Pass(self, enc, desc);
             return enc;
         };
     });
@@ -1480,6 +2132,10 @@ static void installPresentHooks(void) {
         if (!fgAvailable) return;
         @autoreleasepool {
             for (NSUInteger i = 0; i < count; i++) {
+                if (snapshotRequested) {
+                    noteSameQueueSubmit(queue, buffers[i]);
+                    continue;
+                }
                 id<MTLTexture> target = objc_getAssociatedObject(buffers[i], &kDrawableTargetKey);
                 if (!target) continue;
                 objc_setAssociatedObject(buffers[i], &kDrawableTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1494,8 +2150,9 @@ static void installPresentHooks(void) {
     static char kFeedbackKey;
     hookAll(@selector(commit:count:), signals, ^id(IMP orig) {
         return ^(id self, const id *buffers, NSUInteger count) {
+            if (snapshotCommit) { ((void (*)(id, SEL, const id *, NSUInteger))orig)(self, @selector(commit:count:), buffers, count); return; }
             bump(kMTL4Commit);
-            if (config.hud && [self respondsToSelector:@selector(commit:count:options:)]) {
+            if (presenterSettings()->hud && [self respondsToSelector:@selector(commit:count:options:)]) {
                 MTL4CommitOptions *options = [MTL4CommitOptions new];
                 [options addFeedbackHandler:^(id<MTL4CommitFeedback> fb) { addGpuSpan(fb.GPUStartTime, fb.GPUEndTime); }];
                 innerCommit++;
@@ -1509,9 +2166,9 @@ static void installPresentHooks(void) {
     });
     hookAll(@selector(commit:count:options:), signals, ^id(IMP orig) {
         return ^(id self, const id *buffers, NSUInteger count, id options) {
-            if (innerCommit) { ((void (*)(id, SEL, const id *, NSUInteger, id))orig)(self, @selector(commit:count:options:), buffers, count, options); return; }
+            if (innerCommit || snapshotCommit) { ((void (*)(id, SEL, const id *, NSUInteger, id))orig)(self, @selector(commit:count:options:), buffers, count, options); return; }
             bump(kMTL4Commit);
-            if (config.hud) {
+            if (presenterSettings()->hud) {
                 if (!options) options = [MTL4CommitOptions new];
                 if (!objc_getAssociatedObject(options, &kFeedbackKey)) {
                     objc_setAssociatedObject(options, &kFeedbackKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1560,7 +2217,9 @@ static void installLayerHook(void) {
             }
             id<CAMetalDrawable> drawable = ((id (*)(id, SEL))orig)(self, @selector(nextDrawable));
             if (--depth == 0 && drawable) @autoreleasepool {
-                drawableTextures[atomic_fetch_add(&drawableIndex, 1) % 8] = (__bridge void *)drawable.texture;
+                id<MTLTexture> texture = drawable.texture;
+                drawableTextures[atomic_fetch_add(&drawableIndex, 1) % 8] = (__bridge void *)texture;
+                if (snapshotRequested && fgAvailable) rememberMetal4Acquisition(self, drawable, texture);
                 if (diagActive())
                     lsfg_log(@"diag nextDrawable -> texture %@ on %@", describeTexture(drawable.texture), threadName());
             }
@@ -1598,7 +2257,7 @@ void lsfgHudReadTotals(LSFGHudTotals *t) {
         });
         t->displayPassMs = recent[n / 4] / 1e6;
     }
-    t->lsfgInGameWork = fgQueue == nil;
+    t->lsfgInGameWork = !snapshotActive() && fgQueue == nil;
     t->settingsChanges = atomic_load(&totalSettingsChanges);   // the Metal 4 path runs LSFG on its own queue
 }
 // The DLSS replacement's median GPU time over the last second, for the HUD (nssStatsLine sets them).
@@ -1616,11 +2275,14 @@ static void publishHUD(const long *c, int shown, double mean, double sd, double 
     h.fgGpuMs = fgRunLSFG ? fgMs : 0; h.presentGpuMs = presentMs; h.queuedMs = queuedMs; h.gpuBusy = busy;
     if (!fgAvailable) snprintf(h.frameGen, sizeof h.frameGen, "unavailable");
     else if (lsfgMissing) snprintf(h.frameGen, sizeof h.frameGen, "needs Lossless Scaling");
-    else if (!atomic_load(&fgOn)) snprintf(h.frameGen, sizeof h.frameGen, "off");
+    else if (!(snapshotActive() ? snapshotConfig.enabled : atomic_load(&fgOn))) snprintf(h.frameGen, sizeof h.frameGen, "off");
     else if (atomic_load(&fgSteppedAside)) snprintf(h.frameGen, sizeof h.frameGen, "paused: game above half refresh");
-    else if (config.flowScale < 0.99f)
-        snprintf(h.frameGen, sizeof h.frameGen, "LSFG %d\u00d7 %s, flow %.0f%%", config.multiplier, config.performance ? "performance" : "quality", config.flowScale * 100);
-    else snprintf(h.frameGen, sizeof h.frameGen, "LSFG %d\u00d7 %s", config.multiplier, config.performance ? "performance" : "quality");
+    else {
+        const HookConfig *settings = presenterSettings();
+        if (settings->flowScale < 0.99f)
+            snprintf(h.frameGen, sizeof h.frameGen, "LSFG %d\u00d7 %s, flow %.0f%%", settings->multiplier, settings->performance ? "performance" : "quality", settings->flowScale * 100);
+        else snprintf(h.frameGen, sizeof h.frameGen, "LSFG %d\u00d7 %s", settings->multiplier, settings->performance ? "performance" : "quality");
+    }
     if (hudUpscaleKind == 1) {
         static const char *q[] = {"low", "mid", "high", "fast"};
         snprintf(h.upscaler, sizeof h.upscaler, "NSS %s", q[MAX(0, MIN(config.nssQuality, 3))]);
@@ -1681,7 +2343,7 @@ static void startStatsTimer(void) {
                          wu / 1000.0, fu / 1000.0 / fn, en ? ens / 1e6 / en : 0.0,
                          ln ? lu / 1000.0 / ln : 0.0, qn ? qu / 1000.0 / qn : 0.0, adaptiveBuffer * 1000, busy * 100);
         else if (busy > 0) lsfg_log(@"timing: GPU busy %.0f%% (frame generation idle)", busy * 100);
-        if (config.hud) {
+        if (presenterSettings()->hud) {
             // The HUD's frame cost over the last second, per game frame.
             static LSFGHudTotals prev;
             LSFGHudTotals now;
@@ -1700,7 +2362,7 @@ static void startStatsTimer(void) {
             }
             prev = now;
         }
-        if (config.hud)
+        if (presenterSettings()->hud)
             publishHUD(c, hudShown, hudMean, hudSd, hudMax, hudDropped, fn ? fu / 1000.0 / fn : 0, ln ? lu / 1000.0 / ln : 0,
                        qn ? qu / 1000.0 / qn : 0, busy);
         reloadConfigIfChanged();
@@ -1731,6 +2393,15 @@ __attribute__((constructor)) static void lsfg_unix_init(void) {
         // LSFG_EXE_PATH: pretend to be this .exe (tests; under Wine the PE side sends the real path).
         if (getenv("LSFG_EXE_PATH")) exePath = @(getenv("LSFG_EXE_PATH"));
         loadConfig();
+        const char *snapshot = getenv("LSFG_METAL4_SAME_QUEUE_COPY");
+        if (snapshot && strcmp(snapshot, "1") == 0) {
+            // Explicit launch settings avoid depending on when Wine reports the .exe path.
+            snapshotRequested = config.scaler == 0 &&
+                ((envOn("LSFG_FG", NO) && config.multiplier == 2) || (!config.enabled && config.hud));
+            if (snapshotRequested) snapshotConfig = config;
+            lsfg_log(@"LSFG_METAL4_SAME_QUEUE_COPY %s", snapshotRequested ? "requested; waiting for a verified Metal 4 drawable" :
+                     "ignored: scaling must be off, with FG off/HUD on or explicit 2x FG");
+        }
         // A Lossless.dll the user added in the app (a copy bought outside Steam) wins over the Steam install;
         // LSFG_DLL from the environment wins over both. The bridges read LSFG_DLL when they load the DLL.
         NSString *chosenDLL = [appDataDir() stringByAppendingPathComponent:@"lossless/Lossless.dll"];
@@ -1767,7 +2438,10 @@ static double frameCapInterval(void) {
     if (refresh <= 0) refresh = effectiveRefresh();
     if (refresh <= 0) return 0;
     if (NSProcessInfo.processInfo.lowPowerModeEnabled) refresh = MAX(refresh, 1.0 / 60);
-    int shown = atomic_load(&fgOn) && fgAvailable && !lsfgMissing ? config.multiplier : 1;
+    BOOL snapshot = snapshotActive();
+    BOOL stopped = standardStopped() || (snapshot && (atomic_load(&snapshotState) < 0 || atomic_load(&overlayState) < 0));
+    BOOL fgEnabled = snapshot ? snapshotConfig.enabled : atomic_load(&fgOn);
+    int shown = !stopped && fgEnabled && fgAvailable && !lsfgMissing ? (snapshot ? snapshotConfig.multiplier : config.multiplier) : 1;
     int fit = MAX(1, (int)floor(1.0 / refresh / 30 + 0.25));   // real frames at 30 fps or more
     return refresh * MIN(shown, fit);
 }
