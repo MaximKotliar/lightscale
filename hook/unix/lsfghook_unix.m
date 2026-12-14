@@ -1092,9 +1092,11 @@ static void lsfgTimingCollect(int slot) {
     atomic_fetch_add(&totalLsfgFrames, 1);
 }
 
-static void fgEncode(id<MTLCommandBuffer> cb, id<MTLTexture> target, void (^targetRead)(id<MTLCommandBuffer>)) {
+// target: the game's drawable texture (the frame taken over). source: where its frame is read from, the drawable
+// itself on Metal 3, a copy the game's queue made of it on Metal 4.
+static void fgEncode(id<MTLCommandBuffer> cb, id<MTLTexture> target, id<MTLTexture> source) {
     int state = atomic_load(&fgState);
-    if (state == 0) fgCreateContext(cb.device, target);
+    if (state == 0) fgCreateContext(cb.device, source);
     if (state != 2) return;
     void *rebuilt = atomic_exchange(&fgPending, NULL);
     if (rebuilt) {
@@ -1107,7 +1109,7 @@ static void fgEncode(id<MTLCommandBuffer> cb, id<MTLTexture> target, void (^targ
                            ^{ bridge.destroy(old); });
         }];
     }
-    if (target.width != fgWidth || target.height != fgHeight || target.pixelFormat != fgFormat) {
+    if (source.width != fgWidth || source.height != fgHeight || source.pixelFormat != fgFormat) {
         if (atomic_exchange(&overlayState, -1) == 2) {
             lsfg_log(@"frame size or format changed; frame generation off (restart the game)");
             CAMetalLayer *o = overlay;
@@ -1148,11 +1150,10 @@ static void fgEncode(id<MTLCommandBuffer> cb, id<MTLTexture> target, void (^targ
     // With the HUD on, GPU timestamps between the copy before LSFG and the copy after it time LSFG itself.
     const int timing = config.hud && fgRunLSFG && capture ? lsfgTimingSlot(cb.device) : -1;
     id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoderWithDescriptor:lsfgTimingPass(timing, NO)];
-    if (fgRunLSFG) [blit copyFromTexture:target toTexture:input];
-    if (capture) [blit copyFromTexture:target toTexture:realRing[slot]];
+    if (fgRunLSFG) [blit copyFromTexture:source toTexture:input];
+    if (capture) [blit copyFromTexture:source toTexture:realRing[slot]];
     [blit endEncoding];
-    captureEncode(kCaptureGame, cb, target, fgLayer.colorspace);   // reference frames, on request (lsfg_capture.m)
-    if (targetRead) targetRead(cb);
+    captureEncode(kCaptureGame, cb, source, fgLayer.colorspace);   // reference frames, on request (lsfg_capture.m)
     int generated = 0;
     if (fgRunLSFG) {
         // CPU the game's present thread spends encoding LSFG (wall time, reported in the timing line).
@@ -1193,32 +1194,122 @@ static void fgEncode(id<MTLCommandBuffer> cb, id<MTLTexture> target, void (^targ
 }
 
 // Metal 4 (D3DMetal in GPTK 4): the game submits MTL4 command buffers to an MTL4CommandQueue,
-// which take no Metal 3 encoders. Frame generation runs on our own queue instead, ordered with the
-// game's queue by two shared events: the game's queue signals once the frame is submitted (our
-// work waits for it), and waits until we've copied the frame before running anything after it, so
-// it can't draw into that image again before we've read it. LSFG itself overlaps the game's next
-// frame.
+// which take no Metal 3 encoders. The game's own queue copies the finished frame into one of a few
+// staging textures, right before the game hands the drawable to the display, and signals an event;
+// frame generation runs on our own queue once that event fires. The game's queue never waits for
+// ours: when every staging texture is still being read (our queue fell behind), the frame is
+// skipped and the game presents it itself. LSFG overlaps the game's next frame.
+// (It used to copy on our queue, with the game's queue waiting for that copy. Opening the Steam
+// overlay then could stall the game for good.)
 static id<MTLCommandQueue> fgQueue;   // our queue for the Metal 4 path
+static _Thread_local BOOL ownMTL4Commit;   // our copy, committed to the game's queue: the commit hooks pass it through
 
-static void fgEncodeMetal4(id<MTL4CommandQueue> queue, id<MTLTexture> target) {
+enum { kStages = 3 };
+static struct {
+    id<MTLTexture> texture[kStages];
+    id<MTL4CommandAllocator> allocator[kStages];
+    id<MTL4CommandBuffer> buffer[kStages];
+    id<MTLResidencySet> residency;
+    id<MTLSharedEvent> copied;
+    uint64_t frame;
+    _Atomic unsigned busy;            // stages our queue hasn't finished reading
+    BOOL failed;                      // couldn't set up: the older cross-queue copy is used
+} stage;
+
+static BOOL prepareStages(id<MTLDevice> device, id<MTLTexture> target) {
+    if (stage.failed) return NO;
+    id<MTLTexture> t0 = stage.texture[0];
+    if (t0 && t0.width == target.width && t0.height == target.height && t0.pixelFormat == target.pixelFormat) return YES;
+    if (t0) return NO;                // the frame size changed; fgEncode turns frame generation off
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:target.pixelFormat
+                                                                                 width:target.width height:target.height mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLResidencySet> residency = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:NULL];
+    BOOL ok = residency != nil;
+    for (int i = 0; ok && i < kStages; i++) {
+        stage.texture[i] = [device newTextureWithDescriptor:d];
+        stage.allocator[i] = [device newCommandAllocator];
+        stage.buffer[i] = [device newCommandBuffer];
+        ok = stage.texture[i] && stage.allocator[i] && stage.buffer[i];
+        if (ok) [residency addAllocation:stage.texture[i]];
+    }
+    stage.copied = ok ? [device newSharedEvent] : nil;
+    if (!ok || !stage.copied) {
+        stage.failed = YES;
+        lsfg_log(@"Metal 4: couldn't set up the copy on the game's queue; copying on ours");
+        return NO;
+    }
+    [residency commit];
+    stage.residency = residency;
+    lsfg_log(@"Metal 4: the game's queue copies each frame (%lux%lu), our queue never blocks it",
+             (unsigned long)target.width, (unsigned long)target.height);
+    return YES;
+}
+
+// The older handoff, kept for when the copy can't run on the game's queue: the game's queue waits until
+// our queue has copied the frame.
+static void fgEncodeMetal4CrossQueue(id<MTL4CommandQueue> queue, id<MTLTexture> target) {
     static id<MTLSharedEvent> submitted, copied;
     static uint64_t frame;
-    if (!fgQueue) {
-        fgQueue = [target.device newCommandQueue];
+    if (!submitted) {
         submitted = [target.device newSharedEvent];
         copied = [target.device newSharedEvent];
-        lsfg_log(@"frame generation on the Metal 4 path");
     }
-    if (!fgShouldRun()) return;
     uint64_t n = ++frame;
     [queue signalEvent:submitted value:n];
     id<MTLCommandBuffer> cb = [fgQueue commandBuffer];
     [cb encodeWaitForEvent:submitted value:n];
-    __block BOOL signaled = NO;
-    fgEncode(cb, target, ^(id<MTLCommandBuffer> c) { [c encodeSignalEvent:copied value:n]; signaled = YES; });
-    if (!signaled) [cb encodeSignalEvent:copied value:n];
+    fgEncode(cb, target, target);
+    [cb encodeSignalEvent:copied value:n];
     [cb commit];
     [queue waitForEvent:copied value:n];
+}
+
+static void fgEncodeMetal4(id<MTL4CommandQueue> queue, id<MTLTexture> target) {
+    id<MTLDevice> device = target.device;
+    if (!fgQueue) {
+        fgQueue = [device newCommandQueue];
+        lsfg_log(@"frame generation on the Metal 4 path");
+    }
+    if (!fgShouldRun()) return;
+    if (!prepareStages(device, target)) {
+        if (stage.failed) { fgEncodeMetal4CrossQueue(queue, target); return; }
+        // The frame size changed: fgEncode turns frame generation off (and removes the overlay) before reading it.
+        id<MTLCommandBuffer> cb = [fgQueue commandBuffer];
+        fgEncode(cb, target, target);
+        [cb commit];
+        return;
+    }
+    int i = 0;
+    for (; i < kStages; i++)
+        if (!(atomic_fetch_or(&stage.busy, 1U << i) & (1U << i))) break;
+    if (i == kStages) { bump(kSkipped); return; }
+
+    // On the game's queue, after everything it submitted for this frame: copy the drawable, then signal.
+    id<MTL4CommandBuffer> copy = stage.buffer[i];
+    [stage.allocator[i] reset];       // its last use finished before our queue released the stage
+    [copy beginCommandBufferWithAllocator:stage.allocator[i]];
+    CAMetalLayer *layer = fgLayer;
+    if ([layer respondsToSelector:@selector(residencySet)] && layer.residencySet) [copy useResidencySet:layer.residencySet];
+    [copy useResidencySet:stage.residency];
+    id<MTL4ComputeCommandEncoder> encoder = [copy computeCommandEncoder];
+    [encoder barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+    [encoder copyFromTexture:target toTexture:stage.texture[i]];
+    [encoder endEncoding];
+    [copy endCommandBuffer];
+    ownMTL4Commit = YES;
+    [queue commit:&copy count:1];
+    ownMTL4Commit = NO;
+    uint64_t n = ++stage.frame;
+    [queue signalEvent:stage.copied value:n];
+
+    id<MTLCommandBuffer> cb = [fgQueue commandBuffer];
+    [cb encodeWaitForEvent:stage.copied value:n];
+    fgEncode(cb, target, stage.texture[i]);
+    const unsigned bit = 1U << i;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) { atomic_fetch_and(&stage.busy, ~bit); }];
+    [cb commit];
 }
 
 // A game may draw into the drawable in several Metal 4 submissions per frame (TLOU Part II: the
@@ -1392,7 +1483,7 @@ static void installPresentHooks(void) {
                 id<MTLTexture> target = fgAvailable ? objc_getAssociatedObject(self, &kDrawableTargetKey) : nil;
                 if (target) {
                     objc_setAssociatedObject(self, &kDrawableTargetKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-                    if (fgShouldRun()) fgEncode(self, target, nil);
+                    if (fgShouldRun()) fgEncode(self, target, target);
                 }
                 // Every command buffer the game commits counts toward GPU busy time (ours don't).
                 id<MTLCommandQueue> owner = [(id<MTLCommandBuffer>)self commandQueue];
@@ -1494,6 +1585,7 @@ static void installPresentHooks(void) {
     static char kFeedbackKey;
     hookAll(@selector(commit:count:), signals, ^id(IMP orig) {
         return ^(id self, const id *buffers, NSUInteger count) {
+            if (ownMTL4Commit) { ((void (*)(id, SEL, const id *, NSUInteger))orig)(self, @selector(commit:count:), buffers, count); return; }
             bump(kMTL4Commit);
             if (config.hud && [self respondsToSelector:@selector(commit:count:options:)]) {
                 MTL4CommitOptions *options = [MTL4CommitOptions new];
@@ -1509,7 +1601,7 @@ static void installPresentHooks(void) {
     });
     hookAll(@selector(commit:count:options:), signals, ^id(IMP orig) {
         return ^(id self, const id *buffers, NSUInteger count, id options) {
-            if (innerCommit) { ((void (*)(id, SEL, const id *, NSUInteger, id))orig)(self, @selector(commit:count:options:), buffers, count, options); return; }
+            if (innerCommit || ownMTL4Commit) { ((void (*)(id, SEL, const id *, NSUInteger, id))orig)(self, @selector(commit:count:options:), buffers, count, options); return; }
             bump(kMTL4Commit);
             if (config.hud) {
                 if (!options) options = [MTL4CommitOptions new];
