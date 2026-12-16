@@ -1,6 +1,6 @@
 #!/bin/bash
 # Builds the CrossOver hook: Windows PE side (clang + lld-link, no SDK) and
-# native x86_64 macOS side (wineloader runs under Rosetta).
+# universal macOS side (native ARM64 Wine or x86_64 Wine under Rosetta).
 set -euo pipefail
 cd "$(dirname "$0")"
 LLVM=${LLVM:-/opt/homebrew/opt/llvm/bin}
@@ -44,13 +44,14 @@ NSS=${NSS_METAL:-../vendor/nss-metal}
 IMGUI=${IMGUI:-../vendor/imgui}
 HUD_SRC=(unix/lsfg_hud.mm "$IMGUI/backends/imgui_impl_metal.mm" "$IMGUI/imgui.cpp" "$IMGUI/imgui_draw.cpp"
          "$IMGUI/imgui_tables.cpp" "$IMGUI/imgui_widgets.cpp")
+ARCHES=(-arch x86_64 -arch arm64)
 HUD_OBJ=()
 for src in "${HUD_SRC[@]}"; do
     obj="$OUT/obj/$(basename "$src").o"
-    clang++ -arch x86_64 -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=14.0 -I"$IMGUI" -c "$src" -o "$obj"
+    clang++ "${ARCHES[@]}" -std=c++17 -O2 -fobjc-arc -mmacosx-version-min=14.0 -I"$IMGUI" -c "$src" -o "$obj"
     HUD_OBJ+=("$obj")
 done
-clang -arch x86_64 -dynamiclib -O2 -Wall -fobjc-arc -mmacosx-version-min=14.0 -Wno-unguarded-availability-new \
+clang "${ARCHES[@]}" -dynamiclib -O2 -Wall -fobjc-arc -mmacosx-version-min=14.0 -Wno-unguarded-availability-new \
     -I"$NSS/Sources/NSSMetal/include" \
     -framework AppKit -framework Foundation -framework Metal -framework MetalFX -framework QuartzCore -framework IOKit \
     -framework ImageIO -framework UniformTypeIdentifiers -lc++ \
@@ -60,15 +61,21 @@ clang -arch x86_64 -dynamiclib -O2 -Wall -fobjc-arc -mmacosx-version-min=14.0 -W
 rm -rf "$OUT/NSSWeights" && cp -R "$NSS/Sources/NSSMetal/Weights" "$OUT/NSSWeights"
 codesign -s - -f "$OUT/lsfghook.so" 2>/dev/null
 
-# LSFG engine for the hook: lsfg-metal's C API (vendor/lsfg-metal), built for x86_64 like wineloader.
-LSFG=${LSFG_METAL:-../vendor/lsfg-metal}
-(cd "$LSFG" && swift build -c release --arch x86_64 --product LSFGBridge >/dev/null)
-cp "$(cd "$LSFG" && swift build -c release --arch x86_64 --product LSFGBridge --show-bin-path)/libLSFGBridge.dylib" "$OUT/liblsfgbridge.dylib"
-codesign -s - -f "$OUT/liblsfgbridge.dylib" 2>/dev/null
+# SwiftPM's native build system honors --arch for the single-slice builds.
+build_bridge() {
+    local package=$1 product=$2 output=$3 arch bin
+    local slices=()
+    for arch in x86_64 arm64; do
+        local args=(--package-path "$package" --build-system native -c release --arch "$arch" --product "$product")
+        swift build "${args[@]}" >/dev/null
+        bin=$(swift build "${args[@]}" --show-bin-path)
+        lipo -verify_arch "$arch" "$bin/lib$product.dylib"
+        slices+=("$bin/lib$product.dylib")
+    done
+    lipo -create "${slices[@]}" -output "$output"
+    codesign -s - -f "$output" 2>/dev/null
+}
 
-# Lossless Scaling's spatial upscalers for the hook: lss-metal's C API (vendor/lss-metal), x86_64 too.
-LSS=${LSS_METAL:-../vendor/lss-metal}
-(cd "$LSS" && swift build -c release --arch x86_64 --product LSSBridge >/dev/null)
-cp "$(cd "$LSS" && swift build -c release --arch x86_64 --product LSSBridge --show-bin-path)/libLSSBridge.dylib" "$OUT/liblssbridge.dylib"
-codesign -s - -f "$OUT/liblssbridge.dylib" 2>/dev/null
+build_bridge "${LSFG_METAL:-../vendor/lsfg-metal}" LSFGBridge "$OUT/liblsfgbridge.dylib"
+build_bridge "${LSS_METAL:-../vendor/lss-metal}" LSSBridge "$OUT/liblssbridge.dylib"
 echo "built: $(ls "$OUT" | grep -v obj | tr '\n' ' ')"

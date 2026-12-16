@@ -146,13 +146,14 @@ brew install llvm lld@21 spirv-cross spirv-tools   # the hook's Windows DLLs; ke
 DXBC_COMPILER=/path/to/dxbc-spirv/build/tools/dxbc_compiler scripts/build-app.sh   # -> build/Lightscale.app
 ```
 
-Needs Xcode. The two engines are submodules, pinned to tested commits:
+Needs Xcode. The macOS hook and both Swift bridges include arm64 and x86_64 slices. The Windows DLLs remain x64.
+The engine submodules are pinned to tested commits:
 
 | | |
 |---|---|
-| [`vendor/lsfg-metal`](https://github.com/MaximKotliar/lsfg-metal) | LSFG 3.1 frame generation on Metal (Swift package; its C API is built for x86_64 for the hook) |
+| [`vendor/lsfg-metal`](https://github.com/MaximKotliar/lsfg-metal) | LSFG 3.1 frame generation on Metal (Swift package with a C API for the hook) |
 | [`vendor/nss-metal`](https://github.com/MaximKotliar/nss-metal) | Arm Neural Super Sampling on Metal (compiled into the hook) |
-| [`vendor/lss-metal`](https://github.com/MaximKotliar/lss-metal) | Spatial upscalers on Metal: Lossless Scaling's, and NIS from [nis-metal](https://github.com/MaximKotliar/nis-metal), a Swift package dependency (its C API is built for x86_64 for the hook) |
+| [`vendor/lss-metal`](https://github.com/MaximKotliar/lss-metal) | Spatial upscalers on Metal: Lossless Scaling's, and NIS from [nis-metal](https://github.com/MaximKotliar/nis-metal), a Swift package dependency (with a C API for the hook) |
 
 The build bakes every kernel from this Mac's Lossless.dll (`lsfg-metal bake`): frame generation (SPIR-V) and, with
 `DXBC_COMPILER` set ([dxbc-spirv](https://github.com/doitsujin/dxbc-spirv)), the display upscalers (DXBC). Baked
