@@ -177,268 +177,204 @@ import Testing
     #expect(HookFiles.installedVersion(in: file) == nil)
 }
 
-@Suite struct HookPayloadTests {
-    @Test(arguments: ["lsfghook.so", "liblsfgbridge.dylib", "liblssbridge.dylib"])
-    func thinSelectedSourceLeavesCurrentInstallUntouched(file: String) throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
+@Suite final class HookPayloadTests {
+    private static let nativeFiles = ["lsfghook.so", "liblsfgbridge.dylib", "liblssbridge.dylib"]
+    private let fm = FileManager.default
+    private let folder = FileManager.default.temporaryDirectory.appending(path: "lsfg-payload-\(UUID().uuidString)")
+    private var source: URL { folder.appending(path: "source") }
+    private var root: URL { folder.appending(path: "install") }
+    private var builtin: URL { HookFiles.builtinDir(in: root) }
+    private var marker: URL { root.appending(path: "hook.version") }
+    private var legacyRoot: URL { folder.appending(path: "legacy") }
 
-        // A name-only check would accept this source and start replacing shared files.
-        try Self.x86Slice.write(to: f.source.appending(path: file))
-        try Data([1]).write(to: f.source.appending(path: "lsfghook.dll"))
-        #expect(throws: InstallError.self) {
-            try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
+    init() throws {
+        try fm.createDirectory(at: source, withIntermediateDirectories: true)
+        for name in Self.nativeFiles + ["lsfghook.dll", "lsfghook.placeholder.dll", "dinput8.dll", "version.dll", "winmm.dll"] {
+            try (Self.nativeFiles.contains(name) ? Self.universal : Data()).write(to: source.appending(path: name))
         }
-        #expect(try Data(contentsOf: f.builtin.appending(path: "lsfghook.dll")).isEmpty)
-        #expect(try Data(contentsOf: f.builtin.appending(path: file)) == Self.universal)
-        #expect(HookFiles.installedVersion(in: f.marker) == HookFiles.version)
     }
 
-    @Test func oldShellOverwriteInvalidatesAnEqualMarker() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
-        #expect(!HookFiles.needsUpdate(in: f.root, requiresScaling: true))
+    deinit { try? fm.removeItem(at: folder) }
 
-        // Old hook/install.sh copied these files into the same directory, leaving hook.version alone.
-        for file in ["lsfghook.so", "liblsfgbridge.dylib", "liblssbridge.dylib"] {
-            try Self.x86Slice.write(to: f.builtin.appending(path: file))
+    @Test(arguments: nativeFiles, [false, true])
+    func invalidNativeSourceLeavesCurrentInstallUntouched(name: String, linked: Bool) throws {
+        try installCurrent()
+        let file = source.appending(path: name)
+        if linked {
+            let target = folder.appending(path: "universal-target")
+            try fm.moveItem(at: file, to: target)
+            try fm.createSymbolicLink(at: file, withDestinationURL: target)
+        } else {
+            try Self.x86Slice.write(to: file)
         }
-        #expect(HookFiles.installedVersion(in: f.marker) == HookFiles.version)
-        #expect(HookFiles.needsUpdate(in: f.root, requiresScaling: true))
+
+        try #require(try Data(contentsOf: builtin.appending(path: name)) == Self.universal)
+        try #require(try Data(contentsOf: marker) == Data(String(HookFiles.version).utf8))
+        try expectRefusal(requiresScaling: !linked, linkedFile: linked ? file : nil, alsoFresh: true)
     }
 
     @Test(arguments: [false, true])
-    func equalMarkerRepairsOnlyTheManagedLegacyLibPath(generatedWineSection: Bool) throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        let legacyBuiltin = HookFiles.builtinDir(in: f.legacyRoot)
-        try FileManager.default.createDirectory(at: legacyBuiltin, withIntermediateDirectories: true)
-        let oldModule = legacyBuiltin.appending(path: "lsfghook.so")
-        try Self.x86Slice.write(to: oldModule)
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
+    func thinInstalledPayloadNeedsRepair(retainsThinScaling: Bool) throws {
+        try installCurrent()
+        #expect(!needsUpdate())
+        for name in retainsThinScaling ? ["liblssbridge.dylib"] : Self.nativeFiles {
+            try Self.x86Slice.write(to: builtin.appending(path: name))
+        }
+        #expect(HookFiles.installedVersion(in: marker) == HookFiles.version)
+        #expect(needsUpdate())
+        guard retainsThinScaling else { return }
+        try "\(HookFiles.version)\n".write(to: marker, atomically: true, encoding: .utf8)
+        try fm.removeItem(at: source.appending(path: "liblssbridge.dylib"))
+        try expectRefusal(requiresScaling: false)
+    }
 
-        let legacyEntry = #""LibPath" = "${CX_ROOT}/lib:\#(f.legacyRoot.path)""#
-        let currentEntry = #""LibPath" = "${CX_ROOT}/lib:\#(f.root.path)""#
+    @Test(arguments: [false, true], [false, true])
+    func managedLegacyLibPathIsRepairedOnlyWhenStale(generatedWineSection: Bool, aliasesCurrentInstall: Bool) throws {
+        try installCurrent()
         let before = generatedWineSection ? "[Bottle]\n; unrelated\n;; lsfg-metal: begin\n[Wine]\n"
             : "[Wine]\n; before the block\n;; lsfg-metal: begin\n"
         let after = "\n;; lsfg-metal: end\n; after the block\n[EnvironmentVariables]\n\"KEEP\" = \"1\"\n"
-        let managed = try f.makeBottle(named: "managed", conf: before + legacyEntry + after)
+        let legacyEntry = #""LibPath" = "${CX_ROOT}/lib:\#(legacyRoot.path)""#
+        let original = before + legacyEntry + after
+        let managed = try makeBottle("managed", conf: original)
+        if aliasesCurrentInstall {
+            try fm.createSymbolicLink(at: legacyRoot, withDestinationURL: root)
+            #expect(!needsUpdate(bottles: [managed]))
+            try setUp(managed)
+            #expect(try Data(contentsOf: managed.conf) == Data(original.utf8))
+            return
+        }
+
+        let oldModule = HookFiles.builtinDir(in: legacyRoot).appending(path: "lsfghook.so")
+        try fm.createDirectory(at: oldModule.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Self.x86Slice.write(to: oldModule)
         let customText = "[Wine]\n" + legacyEntry + "\n"
-        let custom = try f.makeBottle(named: "custom", conf: customText)
-        let modifiedEntry = #""LibPath" = "${CX_ROOT}/lib:\#(f.legacyRoot.path):/custom""#
-        let modifiedBlock = before + modifiedEntry + after
-        let modified = try f.makeBottle(named: "modified", conf: modifiedBlock)
+        let custom = try makeBottle("custom", conf: customText)
+        let modifiedText = before + #""LibPath" = "${CX_ROOT}/lib:\#(legacyRoot.path):/custom""# + after
+        let modified = try makeBottle("modified", conf: modifiedText)
 
-        func needsUpdate(_ bottles: Set<Bottle>) -> Bool {
-            HookFiles.needsUpdate(in: f.root, requiresScaling: true, installedBottles: bottles, legacyRoot: f.legacyRoot)
-        }
-        #expect(!needsUpdate([custom, modified]))
-        #expect(needsUpdate([managed, custom, modified]))
-        try String(HookFiles.version + 1).write(to: f.marker, atomically: true, encoding: .utf8)
-        #expect(!needsUpdate([managed]))
-        try String(HookFiles.version).write(to: f.marker, atomically: true, encoding: .utf8)
+        #expect(!needsUpdate(bottles: [custom, modified]))
+        #expect(needsUpdate(bottles: [managed, custom, modified]))
+        try String(HookFiles.version + 1).write(to: marker, atomically: true, encoding: .utf8)
+        #expect(!needsUpdate(bottles: [managed]))
+        try String(HookFiles.version).write(to: marker, atomically: true, encoding: .utf8)
 
-        let expected = before + currentEntry + after
+        let expected = before + #""LibPath" = "${CX_ROOT}/lib:\#(root.path)""# + after
         for _ in 0..<2 {
-            try HookInstaller.setUpBottle(managed, source: f.source, root: f.root, legacyRoot: f.legacyRoot)
-            #expect(try String(contentsOf: managed.conf, encoding: .utf8) == expected)
-            #expect(!needsUpdate([managed, custom, modified]))
+            try setUp(managed)
+            #expect(try Data(contentsOf: managed.conf) == Data(expected.utf8))
+            #expect(!needsUpdate(bottles: [managed, custom, modified]))
         }
-        #expect(throws: InstallError.self) {
-            try HookInstaller.setUpBottle(custom, source: f.source, root: f.root, legacyRoot: f.legacyRoot)
-        }
-        try HookInstaller.setUpBottle(modified, source: f.source, root: f.root, legacyRoot: f.legacyRoot)
-        #expect(try String(contentsOf: custom.conf, encoding: .utf8) == customText)
-        #expect(try String(contentsOf: modified.conf, encoding: .utf8) == modifiedBlock)
+        #expect(throws: InstallError.self) { try setUp(custom) }
+        try setUp(modified)
+        #expect(try Data(contentsOf: custom.conf) == Data(customText.utf8))
+        #expect(try Data(contentsOf: modified.conf) == Data(modifiedText.utf8))
         #expect(try Data(contentsOf: oldModule) == Self.x86Slice)
-        #expect(HookFiles.installedVersion(in: f.marker) == HookFiles.version)
-    }
-
-    @Test func workingLegacySymlinkDoesNotNeedLibPathRepair() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
-        try FileManager.default.createSymbolicLink(at: f.legacyRoot, withDestinationURL: f.root)
-        let entry = #""LibPath" = "${CX_ROOT}/lib:\#(f.legacyRoot.path)""#
-        let text = "[Wine]\n;; lsfg-metal: begin\n" + entry + "\n;; lsfg-metal: end\n"
-        let bottle = try f.makeBottle(named: "managed", conf: text)
-
-        #expect(!HookFiles.needsUpdate(in: f.root, requiresScaling: true, installedBottles: [bottle], legacyRoot: f.legacyRoot))
-        try HookInstaller.setUpBottle(bottle, source: f.source, root: f.root, legacyRoot: f.legacyRoot)
-        #expect(try String(contentsOf: bottle.conf, encoding: .utf8) == text)
-    }
-
-    @Test(arguments: ["lsfghook.so", "liblsfgbridge.dylib", "liblssbridge.dylib"])
-    func linkedNativeSourceLeavesSharedFilesAndMarkerUntouched(file: String) throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
-        let sourceFile = f.source.appending(path: file)
-        let target = f.folder.appending(path: "universal-target")
-        let fm = FileManager.default
-        try fm.moveItem(at: sourceFile, to: target)
-        try fm.createSymbolicLink(at: sourceFile, withDestinationURL: target)
-        try Data([1]).write(to: f.source.appending(path: "lsfghook.dll"))
-        let installed = ["lsfghook.dll", "lsfghook.so", "liblsfgbridge.dylib", "liblssbridge.dylib"].map {
-            f.builtin.appending(path: $0)
-        } + [f.marker]
-        let before = try installed.map { try Data(contentsOf: $0) }
-
-        do {
-            try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: false)
-            Issue.record("Expected the linked native source to be rejected")
-        } catch InstallError.linkedHookSource(let linkedFile) {
-            #expect(linkedFile.path == sourceFile.path)
-        }
-        #expect(try installed.map { try Data(contentsOf: $0) } == before)
-        for installedFile in installed.dropLast() {
-            #expect(try fm.attributesOfItem(atPath: installedFile.path)[.type] as? FileAttributeType == .typeRegular)
-        }
-        let freshRoot = f.folder.appending(path: "fresh-install")
-        #expect(throws: InstallError.self) {
-            try HookInstaller.installBuiltin(from: f.source, in: freshRoot, requiresScaling: false)
-        }
-        #expect(!fm.fileExists(atPath: freshRoot.path))
+        #expect(HookFiles.installedVersion(in: marker) == HookFiles.version)
     }
 
     @Test func regularNativeSourceRepairsDestinationLinksWithoutWritingThroughThem() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        let fm = FileManager.default
-        try fm.createDirectory(at: f.builtin, withIntermediateDirectories: true)
-        let missing = f.folder.appending(path: "missing-target")
-        let existing = f.folder.appending(path: "existing-target")
+        try fm.createDirectory(at: builtin, withIntermediateDirectories: true)
+        let missing = folder.appending(path: "missing-target")
+        let existing = folder.appending(path: "existing-target")
         try Self.x86Slice.write(to: existing)
-        let module = f.builtin.appending(path: "lsfghook.so")
-        let bridge = f.builtin.appending(path: "liblsfgbridge.dylib")
-        let scaling = f.builtin.appending(path: "liblssbridge.dylib")
-        try fm.createSymbolicLink(at: module, withDestinationURL: missing)
-        try fm.createSymbolicLink(at: bridge, withDestinationURL: existing)
-        try fm.createSymbolicLink(at: scaling, withDestinationURL: missing)
+        let files = Self.nativeFiles.map { builtin.appending(path: $0) }
+        for (file, target) in zip(files, [missing, existing, missing]) {
+            try fm.createSymbolicLink(at: file, withDestinationURL: target)
+        }
 
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
-        for file in [module, bridge, scaling] {
+        try installCurrent()
+        for file in files {
             #expect(try Data(contentsOf: file) == Self.universal)
-            #expect(try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType == .typeRegular)
+            #expect(try fileType(file) == .typeRegular)
         }
         #expect(!fm.fileExists(atPath: missing.path))
         #expect(try Data(contentsOf: existing) == Self.x86Slice)
-        #expect(!HookFiles.needsUpdate(in: f.root, requiresScaling: true))
+        #expect(!needsUpdate())
     }
 
     @Test func packagedInstallRequiresScalingButDevInstallCanOmitIt() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource(scaling: false)
+        try fm.removeItem(at: source.appending(path: "liblssbridge.dylib"))
         #expect(throws: InstallError.self) {
-            try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
+            try HookInstaller.installBuiltin(from: source, in: root, requiresScaling: true)
         }
-        #expect(!FileManager.default.fileExists(atPath: f.builtin.path))
+        #expect(!fm.fileExists(atPath: builtin.path))
 
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: false)
-        #expect(!FileManager.default.fileExists(atPath: f.builtin.appending(path: "liblssbridge.dylib").path))
-        #expect(throws: InstallError.self) { try HookFiles.recordInstall(in: f.root, requiresScaling: true) }
-        #expect(HookFiles.installedVersion(in: f.marker) == nil)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: false)
-        #expect(!HookFiles.needsUpdate(in: f.root, requiresScaling: false))
-        #expect(HookFiles.needsUpdate(in: f.root, requiresScaling: true))
-    }
-
-    @Test func devPayloadWithoutScalingCannotReplaceAnInstallWithThinScaling() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        try HookFiles.recordInstall(in: f.root, requiresScaling: true)
-        let bridge = "liblssbridge.dylib"
-        try Self.x86Slice.write(to: f.builtin.appending(path: bridge))
-        try "\(HookFiles.version)\n".write(to: f.marker, atomically: true, encoding: .utf8)
-        try FileManager.default.removeItem(at: f.source.appending(path: bridge))
-        try Data([1]).write(to: f.source.appending(path: "lsfghook.dll"))
-
-        let installed = ["lsfghook.dll", "lsfghook.so", "liblsfgbridge.dylib", bridge].map { f.builtin.appending(path: $0) }
-            + [f.marker]
-        let before = try installed.map { try Data(contentsOf: $0) }
-        #expect(throws: InstallError.self) {
-            try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: false)
-        }
-        #expect(try installed.map { try Data(contentsOf: $0) } == before)
+        try HookInstaller.installBuiltin(from: source, in: root, requiresScaling: false)
+        #expect(!fm.fileExists(atPath: builtin.appending(path: "liblssbridge.dylib").path))
+        #expect(throws: InstallError.self) { try HookFiles.recordInstall(in: root, requiresScaling: true) }
+        #expect(HookFiles.installedVersion(in: marker) == nil)
+        try HookFiles.recordInstall(in: root, requiresScaling: false)
+        #expect(!needsUpdate(requiresScaling: false))
+        #expect(needsUpdate())
     }
 
     @Test func newerMarkerIsNotDowngradedByRefreshOrInstall() throws {
-        let f = try Fixture()
-        defer { f.cleanUp() }
-        try f.makeSource()
-        try FileManager.default.createDirectory(at: f.builtin, withIntermediateDirectories: true)
-        let installedModule = f.builtin.appending(path: "lsfghook.so")
-        try Self.x86Slice.write(to: installedModule)
+        try fm.createDirectory(at: builtin, withIntermediateDirectories: true)
+        try Self.x86Slice.write(to: builtin.appending(path: "lsfghook.so"))
         let newer = HookFiles.version + 1
-        try String(newer).write(to: f.marker, atomically: true, encoding: .utf8)
-
-        #expect(!HookFiles.needsUpdate(in: f.root, requiresScaling: true))
-        #expect(throws: InstallError.self) {
-            try HookInstaller.installBuiltin(from: f.source, in: f.root, requiresScaling: true)
-        }
-        #expect(try Data(contentsOf: installedModule) == Self.x86Slice)
-        #expect(HookFiles.installedVersion(in: f.marker) == newer)
+        try String(newer).write(to: marker, atomically: true, encoding: .utf8)
+        #expect(!needsUpdate() && HookFiles.installedVersion(in: marker) == newer)
+        try expectRefusal()
     }
 
-    private struct Fixture {
-        let folder = FileManager.default.temporaryDirectory.appending(path: "lsfg-payload-\(UUID().uuidString)")
-        var source: URL { folder.appending(path: "source") }
-        var root: URL { folder.appending(path: "install") }
-        var legacyRoot: URL { folder.appending(path: "legacy") }
-        var builtin: URL { root.appending(path: "wine/x86_64-windows") }
-        var marker: URL { root.appending(path: "hook.version") }
+    private func installCurrent() throws {
+        try HookInstaller.installBuiltin(from: source, in: root, requiresScaling: true)
+        try HookFiles.recordInstall(in: root, requiresScaling: true)
+        try #require(try Data(contentsOf: builtin.appending(path: "lsfghook.dll")).isEmpty)
+    }
 
-        init() throws { try FileManager.default.createDirectory(at: source, withIntermediateDirectories: true) }
-        func cleanUp() { try? FileManager.default.removeItem(at: folder) }
+    private func needsUpdate(requiresScaling: Bool = true, bottles: Set<Bottle> = []) -> Bool {
+        HookFiles.needsUpdate(in: root, requiresScaling: requiresScaling, installedBottles: bottles, legacyRoot: legacyRoot)
+    }
 
-        func makeBottle(named name: String, conf: String) throws -> Bottle {
-            let bottle = Bottle(url: folder.appending(path: name))
-            try FileManager.default.createDirectory(at: bottle.system32, withIntermediateDirectories: true)
-            try conf.write(to: bottle.conf, atomically: true, encoding: .utf8)
-            return bottle
-        }
+    private func fileType(_ file: URL) throws -> FileAttributeType? {
+        try fm.attributesOfItem(atPath: file.path)[.type] as? FileAttributeType
+    }
 
-        func makeSource(scaling: Bool = true) throws {
-            for file in ["lsfghook.dll", "lsfghook.placeholder.dll", "dinput8.dll", "version.dll", "winmm.dll"] {
-                try Data().write(to: source.appending(path: file))
+    private func expectRefusal(requiresScaling: Bool = true, linkedFile: URL? = nil, alsoFresh: Bool = false) throws {
+        let names = try fm.contentsOfDirectory(atPath: builtin.path).sorted()
+        let files = names.map { builtin.appending(path: $0) } + [marker]
+        let before = try files.map { try Data(contentsOf: $0) }
+        try #require(files.allSatisfy { try fileType($0) == .typeRegular })
+        // Make a partial copy visible even when the source's other files still match the install.
+        try Data([1]).write(to: source.appending(path: "lsfghook.dll"))
+        let freshRoot = folder.appending(path: "fresh-install")
+        for destination in alsoFresh ? [root, freshRoot] : [root] {
+            #expect {
+                try HookInstaller.installBuiltin(from: source, in: destination, requiresScaling: requiresScaling)
+            } throws: { error in
+                guard let linkedFile else { return error is InstallError }
+                guard case let .linkedHookSource(file) = error as? InstallError else { return false }
+                return file.path == linkedFile.path
             }
-            for file in ["lsfghook.so", "liblsfgbridge.dylib"] + (scaling ? ["liblssbridge.dylib"] : []) {
-                try HookPayloadTests.universal.write(to: source.appending(path: file))
-            }
         }
+        if alsoFresh { #expect(!fm.fileExists(atPath: freshRoot.path)) }
+        #expect(try fm.contentsOfDirectory(atPath: builtin.path).sorted() == names)
+        #expect(try files.map { try Data(contentsOf: $0) } == before)
+        #expect(try files.allSatisfy { try fileType($0) == .typeRegular })
+    }
+
+    private func makeBottle(_ name: String, conf: String) throws -> Bottle {
+        let bottle = Bottle(url: folder.appending(path: name))
+        try fm.createDirectory(at: bottle.system32, withIntermediateDirectories: true)
+        try conf.write(to: bottle.conf, atomically: true, encoding: .utf8)
+        return bottle
+    }
+
+    private func setUp(_ bottle: Bottle) throws {
+        try HookInstaller.setUpBottle(bottle, source: source, root: root, legacyRoot: legacyRoot)
     }
 
     // Thin Mach-O dylib headers with LC_ID_DYLIB, then a fat header with two aligned slices. Never loaded or linked.
     private static let x86Slice = thin(cpu: 0x0100_0007, subtype: 3)
-    private static let universal: Data = {
-        let armSlice = thin(cpu: 0x0100_000c, subtype: 0)
-        let x86Offset = 1 << 12, armOffset = 1 << 14
-        let header: [UInt32] = [0xcafe_babe, 2,
-                               0x0100_0007, 3, UInt32(x86Offset), UInt32(x86Slice.count), 12,
-                               0x0100_000c, 0, UInt32(armOffset), UInt32(armSlice.count), 14]
-        var bytes = Data(count: armOffset + armSlice.count)
-        bytes.replaceSubrange(0..<(header.count * 4), with: header.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) })
-        bytes.replaceSubrange(x86Offset..<(x86Offset + x86Slice.count), with: x86Slice)
-        bytes.replaceSubrange(armOffset..<(armOffset + armSlice.count), with: armSlice)
-        return bytes
-    }()
+    private static let armSlice = thin(cpu: 0x0100_000c, subtype: 0)
+    private static let fatHeader: [UInt32] = [0xcafe_babe, 2,
+                                              0x0100_0007, 3, 0x1000, UInt32(x86Slice.count), 12,
+                                              0x0100_000c, 0, 0x4000, UInt32(armSlice.count), 14]
+    private static let universal = Data(fatHeader.flatMap { withUnsafeBytes(of: $0.bigEndian, Array.init) })
+        + Data(count: 0x1000 - fatHeader.count * 4) + x86Slice
+        + Data(count: 0x4000 - 0x1000 - x86Slice.count) + armSlice
 
     private static func thin(cpu: UInt32, subtype: UInt32) -> Data {
         let header: [UInt32] = [0xfeed_facf, cpu, subtype, 6, 1, 40, 0, 0, 0xd, 40, 24, 0, 0, 0]

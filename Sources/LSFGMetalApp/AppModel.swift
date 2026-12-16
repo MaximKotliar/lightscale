@@ -99,10 +99,7 @@ final class AppModel {
 
     private func checkHookVersion() async {
         let installedBottles = Set(games.filter(\.isInstalled).map(\.bottle))
-        hookUpdateAvailable = !installedBottles.isEmpty && HookFiles.needsUpdate(
-            in: HookFiles.root, requiresScaling: HookFiles.requiresScalingBridge(from: HookFiles.source),
-            installedBottles: installedBottles
-        )
+        hookUpdateAvailable = !installedBottles.isEmpty && HookFiles.needsUpdate(installedBottles: installedBottles)
     }
 
     // MARK: App updates

@@ -36,12 +36,9 @@ enum HookFiles {
             candidates.append(d.appending(path: "hook/build"))
             dir = d.deletingLastPathComponent()
         }
+        // Keep dangling native files visible so install can explain why the selected payload is invalid.
         return candidates.first { candidate in
-            required.allSatisfy { name in
-                let file = candidate.appending(path: name)
-                // Keep a dangling native child visible so install can explain why the payload is invalid.
-                return nativeFiles.contains(name) ? fileOrSymlinkExists(file) : FileManager.default.fileExists(atPath: file.path)
-            }
+            required.allSatisfy { fileExists(candidate.appending(path: $0), includingDanglingLinks: nativeFiles.contains($0)) }
         }
     }
 
@@ -70,19 +67,19 @@ enum HookFiles {
         }
     }
     static func builtinDir(in root: URL) -> URL { root.appending(path: "wine/x86_64-windows") }
-    private static let nativeFiles = ["lsfghook.so", "liblsfgbridge.dylib"]
+    fileprivate static let nativeFiles = ["lsfghook.so", "liblsfgbridge.dylib"]
     static let scalingBridge = "liblssbridge.dylib"
 
     static func isSymbolicLink(_ file: URL) -> Bool {
         (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) != nil
     }
 
-    static func fileOrSymlinkExists(_ file: URL) -> Bool {
-        FileManager.default.fileExists(atPath: file.path) || isSymbolicLink(file)
+    static func fileExists(_ file: URL, includingDanglingLinks: Bool) -> Bool {
+        FileManager.default.fileExists(atPath: file.path) || (includingDanglingLinks && isSymbolicLink(file))
     }
 
     static func hasScalingBridge(in directory: URL) -> Bool {
-        fileOrSymlinkExists(directory.appending(path: scalingBridge))
+        fileExists(directory.appending(path: scalingBridge), includingDanglingLinks: true)
     }
 
     static func requiresScalingBridge(from source: URL?) -> Bool {
@@ -90,8 +87,7 @@ enum HookFiles {
     }
 
     static func requireUniversalPayload(in directory: URL, requiresScaling: Bool, rejectSymlinks: Bool = false) throws {
-        let files = requiresScaling || hasScalingBridge(in: directory) ? nativeFiles + [scalingBridge] : nativeFiles
-        for name in files {
+        for name in requiresScaling || hasScalingBridge(in: directory) ? nativeFiles + [scalingBridge] : nativeFiles {
             let file = directory.appending(path: name)
             if rejectSymlinks, isSymbolicLink(file) { throw InstallError.linkedHookSource(file) }
             guard isUniversalMachO(file) else { throw InstallError.incompatibleHookFile(file) }
@@ -120,8 +116,8 @@ enum HookFiles {
         return Int(text) ?? (version1Hashes.contains(text) ? 1 : nil)   // an older hash: older than any number
     }
 
-    static func needsUpdate(in root: URL, requiresScaling: Bool, installedBottles: Set<Bottle> = [],
-                            legacyRoot: URL = HookFiles.legacyRoot) -> Bool {
+    static func needsUpdate(in root: URL = HookFiles.root, requiresScaling: Bool = HookFiles.requiresScalingBridge(from: HookFiles.source),
+                            installedBottles: Set<Bottle> = [], legacyRoot: URL = HookFiles.legacyRoot) -> Bool {
         let installed = installedVersion(in: versionFile(in: root)) ?? 0
         guard installed == version else { return installed < version }
         // A current marker doesn't guarantee either the payload or the path the bottle loads is current.
@@ -183,7 +179,6 @@ enum HookInstaller {
         guard let crossOver else { throw InstallError.crossOverMissing }
         let fm = FileManager.default
         let root = HookFiles.root
-        let builtin = HookFiles.builtinDir(in: root)
         let requiresScaling = HookFiles.requiresScalingBridge(from: source)
 
         try installBuiltin(from: source, in: root, requiresScaling: requiresScaling)
@@ -200,7 +195,7 @@ enum HookInstaller {
         }
         // Pre-baked kernels, when the app was built with them.
         let baked = source.appending(path: "baked")
-        if fm.fileExists(atPath: baked.path) { try replace(builtin.appending(path: "baked"), with: baked) }
+        if fm.fileExists(atPath: baked.path) { try replace(HookFiles.builtinDir(in: root).appending(path: "baked"), with: baked) }
         try setUpBottle(game.bottle, source: source, root: root, legacyRoot: HookFiles.legacyRoot)
         // Lightscale's OptiScaler under the proxy's name (FSR picked before the hook went in) or under a name the
         // game doesn't load (0.14 and earlier) moves to the right one, which this runs for on every app update.
@@ -216,17 +211,15 @@ enum HookInstaller {
     static func installBuiltin(from source: URL, in root: URL, requiresScaling: Bool) throws {
         try HookFiles.requireNoNewerInstall(in: root)
         try HookFiles.requireUniversalPayload(in: source, requiresScaling: requiresScaling, rejectSymlinks: true)
-        let fm = FileManager.default
         let builtin = HookFiles.builtinDir(in: root)
         let scaling = builtin.appending(path: HookFiles.scalingBridge)
         let copiesScaling = HookFiles.hasScalingBridge(in: source)
-        if !copiesScaling, HookFiles.hasScalingBridge(in: builtin), !HookFiles.isUniversalMachO(scaling) {
+        if !copiesScaling, HookFiles.fileExists(scaling, includingDanglingLinks: true), !HookFiles.isUniversalMachO(scaling) {
             throw InstallError.blocked("The installed \(HookFiles.scalingBridge) is incompatible, and the selected hook has no replacement. Rebuild a complete hook payload with hook/build.sh, including the universal scaling bridge, then retry.")
         }
 
-        try fm.createDirectory(at: builtin, withIntermediateDirectories: true)
-        let files = ["lsfghook.dll", "lsfghook.so", "liblsfgbridge.dylib"] + (copiesScaling ? [HookFiles.scalingBridge] : [])
-        for file in files {
+        try FileManager.default.createDirectory(at: builtin, withIntermediateDirectories: true)
+        for file in ["lsfghook.dll"] + HookFiles.nativeFiles + (copiesScaling ? [HookFiles.scalingBridge] : []) {
             try replace(builtin.appending(path: file), with: source.appending(path: file), removeDanglingLink: true)
         }
     }
@@ -257,14 +250,17 @@ enum HookInstaller {
 
     static func hasStaleLegacyLibPath(in bottle: Bottle, root: URL, legacyRoot: URL) -> Bool {
         guard legacyRoot.resolvingSymlinksInPath().path != root.resolvingSymlinksInPath().path else { return false }
-        return BottleConf(url: bottle.conf).hasSingleEntryBlock(libPathMarker, section: "Wine", entry: libPathEntry(for: legacyRoot))
+        return (try? BottleConf(url: bottle.conf).singleEntryBlock(libPathMarker, section: "Wine", matching: libPathEntry(for: legacyRoot))) != nil
     }
 
     static func setUpBottle(_ bottle: Bottle, source: URL, root: URL, legacyRoot: URL) throws {
         let conf = BottleConf(url: bottle.conf)
         if hasStaleLegacyLibPath(in: bottle, root: root, legacyRoot: legacyRoot) {
-            try conf.replaceSingleEntry(libPathMarker, section: "Wine", matching: libPathEntry(for: legacyRoot),
-                                        with: libPathEntry(for: root))
+            // Recheck on the write path rather than replacing from the earlier read.
+            if var block = try conf.singleEntryBlock(libPathMarker, section: "Wine", matching: libPathEntry(for: legacyRoot)) {
+                block.lines[block.index] = libPathEntry(for: root)
+                try block.lines.joined(separator: "\n").write(to: conf.url, atomically: true, encoding: .utf8)
+            }
         } else if !conf.hasBlock(libPathMarker) {
             let text = (try? String(contentsOf: bottle.conf, encoding: .utf8)) ?? ""
             if text.split(separator: "\n").contains(where: { $0.hasPrefix("\"LibPath\"") }) { throw InstallError.otherLibPath }
@@ -279,7 +275,7 @@ enum HookInstaller {
 
     private static func replace(_ destination: URL, with source: URL, removeDanglingLink: Bool = false) throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath: destination.path) || (removeDanglingLink && HookFiles.isSymbolicLink(destination)) {
+        if HookFiles.fileExists(destination, includingDanglingLinks: removeDanglingLink) {
             try fm.removeItem(at: destination)
         }
         try fm.copyItem(at: source, to: destination)

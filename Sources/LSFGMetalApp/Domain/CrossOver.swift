@@ -124,28 +124,18 @@ struct BottleConf {
         return lines[(i + 1)..<j].filter { !$0.hasPrefix("[") }
     }
 
-    /// Recognizes a block containing just the generated entry, in an existing or generated section.
-    private func singleEntryIndex(in lines: [String], marker: String, section: String, entry: String) -> Int? {
+    /// Locates the exact generated entry, in an existing or generated section.
+    func singleEntryBlock(_ marker: String, section: String, matching entry: String) throws -> (lines: [String], index: Int)? {
+        let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
         guard let start = lines.firstIndex(of: begin(marker)),
               let finish = lines.firstIndex(of: end(marker)), start < finish else { return nil }
         let header = "[\(section)]"
         let body = lines[(start + 1)..<finish]
-        if body.elementsEqual([header, entry]) { return start + 2 }
-        if body.elementsEqual([entry]), lines[..<start].last(where: { $0.hasPrefix("[") }) == header { return start + 1 }
+        if body.elementsEqual([header, entry]) { return (lines, start + 2) }
+        if body.elementsEqual([entry]), lines[..<start].last(where: { $0.hasPrefix("[") }) == header {
+            return (lines, start + 1)
+        }
         return nil
-    }
-
-    func hasSingleEntryBlock(_ marker: String, section: String, entry: String) -> Bool {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return false }
-        return singleEntryIndex(in: text.components(separatedBy: "\n"), marker: marker, section: section, entry: entry) != nil
-    }
-
-    /// Changes only the entry, keeping its position and any section header inside the markers.
-    func replaceSingleEntry(_ marker: String, section: String, matching entry: String, with replacement: String) throws {
-        var lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
-        guard let index = singleEntryIndex(in: lines, marker: marker, section: section, entry: entry) else { return }
-        lines[index] = replacement
-        try lines.joined(separator: "\n").write(to: url, atomically: true, encoding: .utf8)
     }
 
     /// Replaces the block's contents, inside `section` (created inside the block if missing).
