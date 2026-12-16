@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import MachO.dyld.utils
 
 /// The built hook files the app installs (bundled in the app's Resources/Hook).
 /// Arm Neural Super Sampling: kernels and Arm's weights (nss_high.bin, nss_midlow.bin, from nss-metal, with Arm's
@@ -35,7 +36,13 @@ enum HookFiles {
             candidates.append(d.appending(path: "hook/build"))
             dir = d.deletingLastPathComponent()
         }
-        return candidates.first { c in required.allSatisfy { FileManager.default.fileExists(atPath: c.appending(path: $0).path) } }
+        return candidates.first { candidate in
+            required.allSatisfy { name in
+                let file = candidate.appending(path: name)
+                // Keep a dangling native child visible so install can explain why the payload is invalid.
+                return nativeFiles.contains(name) ? fileOrSymlinkExists(file) : FileManager.default.fileExists(atPath: file.path)
+            }
+        }
     }
 
     /// Shared install location, added to each hooked bottle's DLL search path.
@@ -62,21 +69,74 @@ enum HookFiles {
             NSLog("\(AppName.display): moving \(old.path) to \(new.path) failed: \(error)")
         }
     }
-    static var builtinDir: URL { root.appending(path: "wine/x86_64-windows") }
+    static func builtinDir(in root: URL) -> URL { root.appending(path: "wine/x86_64-windows") }
+    private static let nativeFiles = ["lsfghook.so", "liblsfgbridge.dylib"]
+    static let scalingBridge = "liblssbridge.dylib"
+
+    static func isSymbolicLink(_ file: URL) -> Bool {
+        (try? FileManager.default.destinationOfSymbolicLink(atPath: file.path)) != nil
+    }
+
+    static func fileOrSymlinkExists(_ file: URL) -> Bool {
+        FileManager.default.fileExists(atPath: file.path) || isSymbolicLink(file)
+    }
+
+    static func hasScalingBridge(in directory: URL) -> Bool {
+        fileOrSymlinkExists(directory.appending(path: scalingBridge))
+    }
+
+    static func requiresScalingBridge(from source: URL?) -> Bool {
+        Bundle.main.bundleURL.pathExtension == "app" || source.map { hasScalingBridge(in: $0) } == true
+    }
+
+    static func requireUniversalPayload(in directory: URL, requiresScaling: Bool, rejectSymlinks: Bool = false) throws {
+        let files = requiresScaling || hasScalingBridge(in: directory) ? nativeFiles + [scalingBridge] : nativeFiles
+        for name in files {
+            let file = directory.appending(path: name)
+            if rejectSymlinks, isSymbolicLink(file) { throw InstallError.linkedHookSource(file) }
+            guard isUniversalMachO(file) else { throw InstallError.incompatibleHookFile(file) }
+        }
+    }
+
+    static func isUniversalMachO(_ file: URL) -> Bool {
+        var architectures: Set<String> = []
+        let result = macho_for_each_slice(file.path) { slice, _, _, _ in
+            if let name = macho_arch_name_for_mach_header(slice) { architectures.insert(String(cString: name)) }
+        }
+        return result == 0 && architectures.isSuperset(of: ["arm64", "x86_64"])
+    }
 
     /// The hook's version. Raise it when an update changes what games run: anything under hook/, the LSFG and
     /// Lossless Scaling bridges, the baked kernels, NSS's kernels or weights, the proxies. Games then show
     /// "older hook" with an Update button; app updates that leave it alone don't ask.
     static let version = 6
     /// What each install writes (`version`), so an app update can tell its games use an older hook.
-    static var versionFile: URL { root.appending(path: "hook.version") }
+    private static func versionFile(in root: URL) -> URL { root.appending(path: "hook.version") }
     /// Before the number, installs wrote a hash of the bundled files. These are the releases whose hook is version 1.
     static let version1Hashes: Set<String> = ["a9a643f20c70a33f", "d25f7885bdfa03f2", "5dc4f4d48af5a365"]   // 0.17, 0.18, 0.19
-    static var installedVersion: Int? { installedVersion(in: versionFile) }
     static func installedVersion(in file: URL) -> Int? {
         guard let text = (try? String(contentsOf: file, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
         else { return nil }
         return Int(text) ?? (version1Hashes.contains(text) ? 1 : nil)   // an older hash: older than any number
+    }
+
+    static func needsUpdate(in root: URL, requiresScaling: Bool, installedBottles: Set<Bottle> = [],
+                            legacyRoot: URL = HookFiles.legacyRoot) -> Bool {
+        let installed = installedVersion(in: versionFile(in: root)) ?? 0
+        guard installed == version else { return installed < version }
+        // A current marker doesn't guarantee either the payload or the path the bottle loads is current.
+        return (try? requireUniversalPayload(in: builtinDir(in: root), requiresScaling: requiresScaling)) == nil
+            || installedBottles.contains { HookInstaller.hasStaleLegacyLibPath(in: $0, root: root, legacyRoot: legacyRoot) }
+    }
+
+    static func requireNoNewerInstall(in root: URL) throws {
+        guard (installedVersion(in: versionFile(in: root)) ?? 0) <= version else { throw InstallError.newerHookInstalled }
+    }
+
+    static func recordInstall(in root: URL, requiresScaling: Bool) throws {
+        try requireNoNewerInstall(in: root)
+        try requireUniversalPayload(in: builtinDir(in: root), requiresScaling: requiresScaling)
+        try String(version).write(to: versionFile(in: root), atomically: true, encoding: .utf8)
     }
 
     /// Our proxies load "lsfghook.dll" (stored as UTF-16), which identifies them among other mods' DLLs.
@@ -87,11 +147,16 @@ enum HookFiles {
 }
 
 enum InstallError: LocalizedError {
-    case hookFilesMissing, crossOverMissing, blocked(String), otherLibPath
+    case hookFilesMissing, incompatibleHookFile(URL), linkedHookSource(URL), newerHookInstalled, crossOverMissing, blocked(String), otherLibPath
 
     var errorDescription: String? {
         switch self {
-        case .hookFilesMissing: "The hook files are missing. Rebuild the app with scripts/build-app.sh."
+        case .hookFilesMissing: "The hook files are missing. Reinstall the app or rebuild it with scripts/build-app.sh."
+        case let .incompatibleHookFile(file):
+            "\(file.path) is missing or doesn't contain both arm64 and x86_64 Mach-O slices. Reinstall the app or rebuild it with scripts/build-app.sh, then retry the hook install."
+        case let .linkedHookSource(file):
+            "\(file.path) is a symbolic link. Select a hook build with regular native files, then retry the hook install."
+        case .newerHookInstalled: "A newer hook is already installed. Use the newer Lightscale app to install or repair it."
         case .crossOverMissing: "CrossOver isn't installed."
         case let .blocked(reason): reason
         case .otherLibPath: "This bottle already sets a custom LibPath; add \(AppName.display)'s folder to it by hand."
@@ -117,14 +182,11 @@ enum HookInstaller {
         guard let source = HookFiles.source else { throw InstallError.hookFilesMissing }
         guard let crossOver else { throw InstallError.crossOverMissing }
         let fm = FileManager.default
+        let root = HookFiles.root
+        let builtin = HookFiles.builtinDir(in: root)
+        let requiresScaling = HookFiles.requiresScalingBridge(from: source)
 
-        try fm.createDirectory(at: HookFiles.builtinDir, withIntermediateDirectories: true)
-        for file in ["lsfghook.dll", "lsfghook.so", "liblsfgbridge.dylib"] {
-            try replace(HookFiles.builtinDir.appending(path: file), with: source.appending(path: file))
-        }
-        // Lossless Scaling's spatial upscalers (lss-metal), when the app was built with them
-        let scaling = source.appending(path: "liblssbridge.dylib")
-        if fm.fileExists(atPath: scaling.path) { try replace(HookFiles.builtinDir.appending(path: "liblssbridge.dylib"), with: scaling) }
+        try installBuiltin(from: source, in: root, requiresScaling: requiresScaling)
         // NSS upscaler: kernels, and Arm's weights with their license files (Arm AI Model Community License).
         let nssLib = source.appending(path: "nss.metallib")
         if fm.fileExists(atPath: nssLib.path) {
@@ -138,8 +200,8 @@ enum HookInstaller {
         }
         // Pre-baked kernels, when the app was built with them.
         let baked = source.appending(path: "baked")
-        if fm.fileExists(atPath: baked.path) { try replace(HookFiles.builtinDir.appending(path: "baked"), with: baked) }
-        try setUpBottle(game.bottle, source: source)
+        if fm.fileExists(atPath: baked.path) { try replace(builtin.appending(path: "baked"), with: baked) }
+        try setUpBottle(game.bottle, source: source, root: root, legacyRoot: HookFiles.legacyRoot)
         // Lightscale's OptiScaler under the proxy's name (FSR picked before the hook went in) or under a name the
         // game doesn't load (0.14 and earlier) moves to the right one, which this runs for on every app update.
         let current = OptiScaler.installedName(in: game)
@@ -148,7 +210,25 @@ enum HookInstaller {
         try replace(game.folder.appending(path: proxy.fileName), with: source.appending(path: proxy.fileName))
         try await crossOver.reg(["add", overrideKey(game), "/v", proxy.rawValue, "/d", "native,builtin", "/f"], in: game.bottle)
         if movesOptiScaler, OptiScaler.freeName(in: game) != nil { try await OptiScaler.install(game, crossOver: crossOver) }
-        try String(HookFiles.version).write(to: HookFiles.versionFile, atomically: true, encoding: .utf8)
+        try HookFiles.recordInstall(in: root, requiresScaling: requiresScaling)
+    }
+
+    static func installBuiltin(from source: URL, in root: URL, requiresScaling: Bool) throws {
+        try HookFiles.requireNoNewerInstall(in: root)
+        try HookFiles.requireUniversalPayload(in: source, requiresScaling: requiresScaling, rejectSymlinks: true)
+        let fm = FileManager.default
+        let builtin = HookFiles.builtinDir(in: root)
+        let scaling = builtin.appending(path: HookFiles.scalingBridge)
+        let copiesScaling = HookFiles.hasScalingBridge(in: source)
+        if !copiesScaling, HookFiles.hasScalingBridge(in: builtin), !HookFiles.isUniversalMachO(scaling) {
+            throw InstallError.blocked("The installed \(HookFiles.scalingBridge) is incompatible, and the selected hook has no replacement. Rebuild a complete hook payload with hook/build.sh, including the universal scaling bridge, then retry.")
+        }
+
+        try fm.createDirectory(at: builtin, withIntermediateDirectories: true)
+        let files = ["lsfghook.dll", "lsfghook.so", "liblsfgbridge.dylib"] + (copiesScaling ? [HookFiles.scalingBridge] : [])
+        for file in files {
+            try replace(builtin.appending(path: file), with: source.appending(path: file), removeDanglingLink: true)
+        }
     }
 
     /// Removes the game's proxy and override. The bottle setup (LibPath, placeholder) goes too
@@ -171,13 +251,24 @@ enum HookInstaller {
             && FileManager.default.fileExists(atPath: bottle.system32.appending(path: "lsfghook.dll").path)
     }
 
-    private static func setUpBottle(_ bottle: Bottle, source: URL) throws {
+    private static func libPathEntry(for root: URL) -> String {
+        "\"LibPath\" = \"${CX_ROOT}/lib:\(root.path)\""
+    }
+
+    static func hasStaleLegacyLibPath(in bottle: Bottle, root: URL, legacyRoot: URL) -> Bool {
+        guard legacyRoot.resolvingSymlinksInPath().path != root.resolvingSymlinksInPath().path else { return false }
+        return BottleConf(url: bottle.conf).hasSingleEntryBlock(libPathMarker, section: "Wine", entry: libPathEntry(for: legacyRoot))
+    }
+
+    static func setUpBottle(_ bottle: Bottle, source: URL, root: URL, legacyRoot: URL) throws {
         let conf = BottleConf(url: bottle.conf)
-        if !conf.hasBlock(libPathMarker) {
+        if hasStaleLegacyLibPath(in: bottle, root: root, legacyRoot: legacyRoot) {
+            try conf.replaceSingleEntry(libPathMarker, section: "Wine", matching: libPathEntry(for: legacyRoot),
+                                        with: libPathEntry(for: root))
+        } else if !conf.hasBlock(libPathMarker) {
             let text = (try? String(contentsOf: bottle.conf, encoding: .utf8)) ?? ""
             if text.split(separator: "\n").contains(where: { $0.hasPrefix("\"LibPath\"") }) { throw InstallError.otherLibPath }
-            try conf.setBlock(libPathMarker, section: "Wine",
-                              lines: ["\"LibPath\" = \"${CX_ROOT}/lib:\(HookFiles.root.path)\""])
+            try conf.setBlock(libPathMarker, section: "Wine", lines: [libPathEntry(for: root)])
         }
         try replace(bottle.system32.appending(path: "lsfghook.dll"), with: source.appending(path: "lsfghook.placeholder.dll"))
     }
@@ -186,9 +277,11 @@ enum HookInstaller {
         "HKCU\\Software\\Wine\\AppDefaults\\\(game.exe.lastPathComponent)\\DllOverrides"
     }
 
-    private static func replace(_ destination: URL, with source: URL) throws {
+    private static func replace(_ destination: URL, with source: URL, removeDanglingLink: Bool = false) throws {
         let fm = FileManager.default
-        if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+        if fm.fileExists(atPath: destination.path) || (removeDanglingLink && HookFiles.isSymbolicLink(destination)) {
+            try fm.removeItem(at: destination)
+        }
         try fm.copyItem(at: source, to: destination)
     }
 }

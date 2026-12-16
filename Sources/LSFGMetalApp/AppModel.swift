@@ -24,7 +24,7 @@ final class AppModel {
     private(set) var isInstallingAppUpdate = false
     /// Shown once, after a check the user asked for ("up to date").
     var notice: String?
-    /// Hooked games run an older hook than this app ships (it was updated since they were installed).
+    /// Hooked games use an older hook or their shared files or bottle paths need repair.
     private(set) var hookUpdateAvailable = false
     private(set) var isUpdatingHook = false
     var selection: Game.ID?
@@ -98,7 +98,11 @@ final class AppModel {
     }
 
     private func checkHookVersion() async {
-        hookUpdateAvailable = games.contains { $0.isInstalled } && (HookFiles.installedVersion ?? 0) < HookFiles.version
+        let installedBottles = Set(games.filter(\.isInstalled).map(\.bottle))
+        hookUpdateAvailable = !installedBottles.isEmpty && HookFiles.needsUpdate(
+            in: HookFiles.root, requiresScaling: HookFiles.requiresScalingBridge(from: HookFiles.source),
+            installedBottles: installedBottles
+        )
     }
 
     // MARK: App updates
