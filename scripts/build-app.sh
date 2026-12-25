@@ -122,8 +122,9 @@ SIGN=(codesign -f -s "$IDENTITY" --options runtime)
 [ "$IDENTITY" != - ] && SIGN+=(--timestamp)
 # Ad-hoc: only the hook's own files, GPTK keeps Apple's signature.
 INSIDE="$APP/Contents/Resources"; [ "$IDENTITY" = - ] && INSIDE="$APP/Contents/Resources/Hook"
-find "$INSIDE" -type f -print0 | xargs -0 file | grep Mach-O | cut -d: -f1 \
-    | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2- | while IFS= read -r f; do
+find "$INSIDE" -type f -print0 | while IFS= read -r -d '' f; do
+    if [[ $(file -b "$f") == *Mach-O* ]]; then printf '%s\n' "$f"; fi
+done | awk '{ print gsub("/", "/"), $0 }' | sort -rn | cut -d' ' -f2- | while IFS= read -r f; do
     "${SIGN[@]}" "$f" >/dev/null 2>&1 || { echo "can't sign $f" >&2; exit 1; }
 done
 find "$INSIDE" -name "*.framework" -type d -prune | while IFS= read -r f; do

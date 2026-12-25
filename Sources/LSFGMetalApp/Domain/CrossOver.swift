@@ -124,6 +124,20 @@ struct BottleConf {
         return lines[(i + 1)..<j].filter { !$0.hasPrefix("[") }
     }
 
+    /// Locates the exact generated entry, in an existing or generated section.
+    func singleEntryBlock(_ marker: String, section: String, matching entry: String) throws -> (lines: [String], index: Int)? {
+        let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: "\n")
+        guard let start = lines.firstIndex(of: begin(marker)),
+              let finish = lines.firstIndex(of: end(marker)), start < finish else { return nil }
+        let header = "[\(section)]"
+        let body = lines[(start + 1)..<finish]
+        if body.elementsEqual([header, entry]) { return (lines, start + 2) }
+        if body.elementsEqual([entry]), lines[..<start].last(where: { $0.hasPrefix("[") }) == header {
+            return (lines, start + 1)
+        }
+        return nil
+    }
+
     /// Replaces the block's contents, inside `section` (created inside the block if missing).
     func setBlock(_ marker: String, section: String, lines entries: [String]) throws {
         try removeBlock(marker)

@@ -101,7 +101,7 @@ private struct AppUpdateBanner: View {
     }
 }
 
-/// The app was updated and its games still use the hook they were installed with.
+/// The hook is older than the app's copy or the shared native files need repair.
 private struct HookUpdateBanner: View {
     let model: AppModel
 
@@ -110,9 +110,9 @@ private struct HookUpdateBanner: View {
             HStack(spacing: 8) {
                 Image(systemName: "arrow.down.circle.fill").foregroundStyle(.tint)
                 if let running = model.runningGame() {
-                    Text("A newer hook is ready. Quit \(running.name) to update it.").lineLimit(1)
+                    Text("Quit \(running.name) before updating or repairing the hook.").lineLimit(1)
                 } else {
-                    Text("Your games use an older hook than this version of \(AppName.display).").lineLimit(1)
+                    Text("Your games’ hook needs an update or repair.").lineLimit(1)
                     if model.isUpdatingHook {
                         ProgressView().controlSize(.small)
                     } else {

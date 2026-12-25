@@ -9,7 +9,7 @@ First result: The Witcher 3 (DX12, D3DMetal, capped at 30 fps) on an M4 Max show
 `DYLD_INSERT_LIBRARIES` doesn't work: CrossOver's `wineloader` uses the hardened runtime without the entitlement for it. Instead, the hook uses Wine's own way of loading builtin DLLs (the same one CrossOver uses for D3DMetal):
 
 1. **`lsfghook.dll`** is a tiny Windows DLL marked as a Wine builtin. It lives in `~/Library/Application Support/Lightscale/wine/x86_64-windows/`, which the bottle's `cxbottle.conf` adds to Wine's DLL search path (`[Wine] LibPath`). A placeholder copy in the bottle's `system32` makes Wine look it up there.
-2. When it loads, Wine loads its native side, **`lsfghook.so`** (x86_64 macOS code, run under Rosetta like `wineloader`), into the game process.
+2. When it loads, Wine loads the slice of the universal **`lsfghook.so`** that matches the Wine process: arm64 for native ARM64 Wine, or x86_64 for Wine under Rosetta. The two macOS bridges are universal too. The Windows DLLs are still x64, so the `x86_64-windows` directory stays the same.
 3. **A proxy DLL in the game folder** triggers that: `dinput8.dll`, `version.dll` or `winmm.dll`. It forwards every call to the real system DLL and also loads `lsfghook.dll`. A per-game registry override (`<proxy> = native,builtin`) makes Wine use it.
 
 ## How frames are generated and shown
@@ -32,10 +32,11 @@ Things that didn't work, and why (useful for other games):
 
 ## Setup
 
-Requirements: Lossless Scaling owned and installed through Steam in a CrossOver bottle, and the shaders translated once (`scripts/translate-shaders.sh`, see the main README).
+**App-managed installs:** Use Lightscale to install, update, or remove the hook. If an older `hook/install.sh` overwrote the app's files, open an up-to-date Lightscale app, quit the running game, and click **Update** in the hook update or repair banner. The manual installer refuses both install and uninstall when either shared root has a `hook.version` marker; don't remove the marker to bypass it.
+
+**Manual developer installs only:** Use an unmanaged setup, separate from one maintained by the app. Follow the main [Build instructions](../README.md#build) to populate `hook/build` and bake the kernels for your Steam copy of Lossless Scaling. The installer needs both arm64 and x86_64 slices in its macOS payload.
 
 ```bash
-hook/build.sh
 B=~/"Library/Application Support/CrossOver/Bottles/Steam"   # with CXPatcher's CrossOver: B=~/CXPBottles/Steam
 hook/install.sh --bottle "$B" \
     --game-dir "$B/drive_c/Program Files (x86)/Steam/steamapps/common/The Witcher 3/bin/x64_dx12" \
@@ -48,7 +49,9 @@ looks in all of these.
 
 Pick the proxy from the game exe's imports (`llvm-objdump -p game.exe | grep 'DLL Name'`): `dinput8`, `version` or `winmm` (in that order of preference). The installer refuses to overwrite a proxy DLL that isn't ours (another mod).
 
-`--uninstall` with the same arguments removes everything and restores `cxbottle.conf` byte for byte.
+For a manual install, `--uninstall` with the same arguments removes the proxy only if it identifies as Lightscale's, deletes the game's proxy override and the bottle's placeholder, and removes the marked LibPath block. It leaves the shared hook files in place and may migrate a legacy-only shared folder first. Removing a generated block can also remove its `[Wine]` section; it does not restore the backup automatically. The placeholder and LibPath are shared by games in that bottle, so uninstalling one game can affect others.
+
+If both `~/Library/Application Support/Lightscale` and `~/Library/Application Support/lsfg-metal` are distinct folders and the bottle's original generated LibPath still points to the legacy folder, manual install refuses to proceed. Review both unmanaged folders, then update the marked LibPath in `cxbottle.conf` to point to `Lightscale` before retrying. Do not delete either folder without checking its contents. Custom LibPath entries are left alone; a working alias between the two paths needs no change.
 
 Cap the game at half your display's refresh rate (30 on 60 Hz, 60 on 120 Hz, or 30 on 120 Hz) for perfectly even pacing.
 
