@@ -69,7 +69,7 @@ build_bridge() {
         local args=(--package-path "$package" --build-system native -c release --arch "$arch" --product "$product")
         swift build "${args[@]}" >/dev/null
         bin=$(swift build "${args[@]}" --show-bin-path)
-        lipo -verify_arch "$arch" "$bin/lib$product.dylib"
+        lipo "$bin/lib$product.dylib" -verify_arch "$arch"
         slices+=("$bin/lib$product.dylib")
     done
     lipo -create "${slices[@]}" -output "$output"
